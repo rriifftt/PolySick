@@ -132,4 +132,8 @@ impl Vst3Plugin for PolySick {
         &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
 }
 
-nih_export_vst3!(PolySick);
+#[allow(semicolon_in_expressions_from_non_local_macros)]
+mod vst3_export {
+    use super::PolySick;
+    nih_plug::nih_export_vst3!(PolySick);
+}
