@@ -1,0 +1,5 @@
+/target
+*.vst3
+*.zip
+.DS_Store
+Thumbs.db
