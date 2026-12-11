@@ -21,7 +21,7 @@
    * ユーザー専用：`~/Library/Audio/Plug-Ins/VST3/`
    * システム全体：`/Library/Audio/Plug-Ins/VST3/`
 3. 初回のみ、macOS の Gatekeeper 検疫属性を解除するためターミナルで以下を実行します：
-   ```bashG
+   ```bash
    xattr -cr ~/Library/Audio/Plug-Ins/VST3/PolySick.vst3
    ```
 4. DAW を起動（またはプラグインを再スキャン）します。
