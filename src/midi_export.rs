@@ -19,6 +19,27 @@ pub enum MidiExportScope {
     AllMerged,
     /// Multi-track Format 1: 1 MIDI track per audible lane (splits across multiple Ableton tracks)
     AllMultiTrack,
+    /// Single-track Format 0: chosen lanes merged into 1 clip
+    SelectedLanesMerged([bool; NUM_LANES]),
+    /// Multi-track Format 1: chosen lanes split by MIDI channel
+    SelectedLanesMultiTrack([bool; NUM_LANES]),
+}
+
+/// Formats a compact filename/track tag for a lane selection mask (e.g. "All", "T3", "T1-2-5").
+pub fn format_lane_mask_tag(mask: &[bool; NUM_LANES]) -> String {
+    let selected: Vec<usize> = mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &on)| on.then_some(i + 1))
+        .collect();
+    if selected.is_empty() {
+        "None".to_string()
+    } else if selected.len() == NUM_LANES {
+        "All".to_string()
+    } else {
+        let joined: Vec<String> = selected.iter().map(|n| n.to_string()).collect();
+        format!("T{}", joined.join("-"))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,11 +63,21 @@ pub fn render_midi_bytes(
     let total_ticks = (total_beats * MIDI_PPQ as f64).round() as u32;
 
     let mut snap = EngineParamsSnapshot::from_params(params);
-    if let MidiExportScope::SelectedTrack(sel) = scope {
-        for i in 0..NUM_LANES {
-            snap.lanes[i].solo = i == sel;
-            snap.lanes[i].mute = i != sel;
+    match scope {
+        MidiExportScope::SelectedTrack(sel) => {
+            for i in 0..NUM_LANES {
+                snap.lanes[i].solo = i == sel;
+                snap.lanes[i].mute = i != sel;
+            }
         }
+        MidiExportScope::SelectedLanesMerged(mask)
+        | MidiExportScope::SelectedLanesMultiTrack(mask) => {
+            for i in 0..NUM_LANES {
+                snap.lanes[i].solo = mask[i];
+                snap.lanes[i].mute = !mask[i];
+            }
+        }
+        MidiExportScope::AllMerged | MidiExportScope::AllMultiTrack => {}
     }
 
     // Offline render at 48 kHz in 256-sample blocks so all timing/ratchet/CC/inter-lane logic is 100% identical to live playback
@@ -59,9 +90,14 @@ pub fn render_midi_bytes(
     let mut ev_buf = FixedEventBuffer::new();
 
     // Collect events bucketed by MIDI channel (or track)
-    let mut lane_events: Vec<Vec<RawMidiEvent>> = match scope {
-        MidiExportScope::AllMultiTrack => vec![Vec::new(); 16],
-        _ => vec![Vec::new()],
+    let is_multi_track = matches!(
+        scope,
+        MidiExportScope::AllMultiTrack | MidiExportScope::SelectedLanesMultiTrack(_)
+    );
+    let mut lane_events: Vec<Vec<RawMidiEvent>> = if is_multi_track {
+        vec![Vec::new(); 16]
+    } else {
+        vec![Vec::new()]
     };
 
     // Track active notes per channel to ensure clean NoteOff at clip end (prevents hanging clips in Ableton)
@@ -140,9 +176,10 @@ pub fn render_midi_bytes(
                 }
             };
 
-            match scope {
-                MidiExportScope::AllMultiTrack => lane_events[ch as usize].push(raw),
-                _ => lane_events[0].push(raw),
+            if is_multi_track {
+                lane_events[ch as usize].push(raw);
+            } else {
+                lane_events[0].push(raw);
             }
         }
         pos += n;
@@ -157,16 +194,17 @@ pub fn render_midi_bytes(
                     bytes: [0x80 | ch, note, 0],
                     len: 3,
                 };
-                match scope {
-                    MidiExportScope::AllMultiTrack => lane_events[ch as usize].push(off),
-                    _ => lane_events[0].push(off),
+                if is_multi_track {
+                    lane_events[ch as usize].push(off);
+                } else {
+                    lane_events[0].push(off);
                 }
             }
         }
     }
 
     match scope {
-        MidiExportScope::AllMultiTrack => {
+        MidiExportScope::AllMultiTrack | MidiExportScope::SelectedLanesMultiTrack(_) => {
             let mut tracks: Vec<Vec<u8>> = Vec::new();
             tracks.push(build_tempo_track(bpm));
             for (ch, mut evs) in lane_events.into_iter().enumerate() {
@@ -198,6 +236,14 @@ pub fn render_midi_bytes(
             let track = build_single_track_with_tempo("PolySick All", bpm, &evs, total_ticks);
             encode_smf(0, MIDI_PPQ, &[track])
         }
+        MidiExportScope::SelectedLanesMerged(mask) => {
+            let mut evs = lane_events.remove(0);
+            evs.sort_by_key(|e| e.tick);
+            let tag = format_lane_mask_tag(&mask);
+            let track =
+                build_single_track_with_tempo(&format!("PolySick {tag}"), bpm, &evs, total_ticks);
+            encode_smf(0, MIDI_PPQ, &[track])
+        }
     }
 }
 
@@ -217,6 +263,14 @@ pub fn export_midi_to_disk(
     bars: u32,
     scope: MidiExportScope,
 ) -> Result<PathBuf, String> {
+    if let MidiExportScope::SelectedLanesMerged(mask)
+    | MidiExportScope::SelectedLanesMultiTrack(mask) = scope
+    {
+        if !mask.iter().any(|&on| on) {
+            return Err("No tracks selected".to_string());
+        }
+    }
+
     let bpm = (feedback.current_bpm_x100.load(Ordering::Relaxed) as f64 / 100.0).clamp(20.0, 999.0);
     let data = render_midi_bytes(params, bpm, bars, scope);
 
@@ -227,6 +281,19 @@ pub fn export_midi_to_disk(
         MidiExportScope::SelectedTrack(sel) => format!("T{}", sel + 1),
         MidiExportScope::AllMerged => "Merged".to_string(),
         MidiExportScope::AllMultiTrack => "MultiCh".to_string(),
+        MidiExportScope::SelectedLanesMerged(mask) => {
+            let tag = format_lane_mask_tag(&mask);
+            let count = mask.iter().filter(|&&on| on).count();
+            if count == 1 {
+                tag
+            } else {
+                format!("{tag}_Merged")
+            }
+        }
+        MidiExportScope::SelectedLanesMultiTrack(mask) => {
+            let tag = format_lane_mask_tag(&mask);
+            format!("{tag}_MultiCh")
+        }
     };
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -379,5 +446,55 @@ mod tests {
         assert_eq!(&smf1[0..4], b"MThd");
         assert_eq!(u16::from_be_bytes([smf1[8], smf1[9]]), 1); // Format 1
         assert!(u16::from_be_bytes([smf1[10], smf1[11]]) >= 2); // Tempo track + at least 1 note track
+    }
+
+    #[test]
+    fn midi_export_selected_lanes_only_emits_chosen_tracks() {
+        use crate::state::{StepData, StepState};
+
+        let params = PolySickParams::default();
+        // Clear all steps first
+        for lane in 0..NUM_LANES {
+            for s in 0..32 {
+                params.seq_state.store_step(lane, s, StepData::DEFAULT);
+            }
+        }
+        // Enable step 0 on Track 1 (note 36), Track 2 (note 38), Track 3 (note 42)
+        let mut on = StepData::DEFAULT;
+        on.state = StepState::On;
+        params.seq_state.store_step(0, 0, on);
+        params.seq_state.store_step(1, 0, on);
+        params.seq_state.store_step(2, 0, on);
+
+        let has_note_on = |smf: &[u8], note: u8| -> bool {
+            smf.windows(3)
+                .any(|w| (w[0] & 0xF0) == 0x90 && w[1] == note && w[2] > 0)
+        };
+
+        // Multi-track selection: Track 1 + Track 3 only
+        let mut mask = [false; NUM_LANES];
+        mask[0] = true;
+        mask[2] = true;
+        assert_eq!(format_lane_mask_tag(&mask), "T1-3");
+
+        let merged = render_midi_bytes(&params, 120.0, 1, MidiExportScope::SelectedLanesMerged(mask));
+        assert!(has_note_on(&merged, 36), "Track 1 (36) should be exported");
+        assert!(!has_note_on(&merged, 38), "Track 2 (38) must NOT be exported");
+        assert!(has_note_on(&merged, 42), "Track 3 (42) should be exported");
+
+        // Single-track selection: Track 2 only
+        let mut single = [false; NUM_LANES];
+        single[1] = true;
+        assert_eq!(format_lane_mask_tag(&single), "T2");
+
+        let single_bytes =
+            render_midi_bytes(&params, 120.0, 1, MidiExportScope::SelectedLanesMerged(single));
+        assert!(!has_note_on(&single_bytes, 36));
+        assert!(has_note_on(&single_bytes, 38));
+        assert!(!has_note_on(&single_bytes, 42));
+
+        // All tracks tag
+        assert_eq!(format_lane_mask_tag(&[true; NUM_LANES]), "All");
+        assert_eq!(format_lane_mask_tag(&[false; NUM_LANES]), "None");
     }
 }

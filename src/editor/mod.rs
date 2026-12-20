@@ -58,6 +58,7 @@ pub struct EditorState {
     pub last_trig_counts: [u32; NUM_LANES],
     pub trig_glow: [f32; NUM_LANES],
     pub export_bars: u32,
+    pub export_lanes: [bool; NUM_LANES],
     pub export_status: Option<String>,
 }
 
@@ -73,6 +74,7 @@ impl Default for EditorState {
             last_trig_counts: [0; NUM_LANES],
             trig_glow: [0.0; NUM_LANES],
             export_bars: 4,
+            export_lanes: [true; NUM_LANES],
             export_status: None,
         }
     }
