@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use nih_plug_egui::egui;
 
-use crate::editor::{EditorState, EditorTab, CELL_INACTIVE, LANE_COLORS, TEXT_MUTED};
+use crate::editor::{kb, EditorState, EditorTab, CELL_INACTIVE, LANE_COLORS, TEXT_MUTED};
 use crate::engine::scale::compute_midi_note;
 use crate::params::{midi_note_name, LaneVoiceMode, PolySickParams};
 use crate::state::{CcStepData, StepData, StepState, TrigCondition, UiFeedbackState, MAX_STEPS};
@@ -57,8 +57,12 @@ pub fn draw_bar_editor(
         let norm_y = (1.0 - (pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
 
         if resp.secondary_clicked() || resp.double_clicked() {
+            state.selected_step = col;
+            state.focused_param = Some(resp.id);
             reset_bar_value(params, lane, col, state.active_tab);
         } else if resp.clicked() || resp.dragged() {
+            state.selected_step = col;
+            state.focused_param = Some(resp.id);
             let shift = ui.input(|i| i.modifiers.shift);
             if state.active_tab == EditorTab::ProbCond && shift && resp.clicked() {
                 // Cycle TrigCondition on Shift+Click
@@ -89,6 +93,47 @@ pub fn draw_bar_editor(
             } else {
                 apply_bar_value(params, lane, col, state.active_tab, norm_y, shift);
                 state.bar_drag_prev = Some((col, norm_y));
+            }
+        }
+    }
+
+    // Keyboard arrow control for Bar Editor:
+    // Left/Right selects step; Up/Down adjusts value for the hovered or selected step.
+    let is_arrow_target = kb::check_arrow_target(ui, state, resp.id, resp.hovered());
+    if is_arrow_target && !ui.ctx().wants_keyboard_input() {
+        let mut moved_step = false;
+        ui.input_mut(|i| {
+            let mods = i.modifiers;
+            if !mods.alt {
+                if i.consume_key(mods, egui::Key::ArrowLeft) {
+                    state.selected_step = state.selected_step.saturating_sub(1);
+                    state.focused_param = Some(resp.id);
+                    moved_step = true;
+                } else if i.consume_key(mods, egui::Key::ArrowRight) {
+                    state.selected_step = (state.selected_step + 1).min(MAX_STEPS - 1);
+                    state.focused_param = Some(resp.id);
+                    moved_step = true;
+                }
+            }
+        });
+
+        if !moved_step {
+            if let Some((dir, mods)) = kb::consume_arrow_step(ui, false) {
+                if let Some(pos) = resp.hover_pos() {
+                    let hov_col = (((pos.x - rect.left()) / cell_w).floor() as isize)
+                        .clamp(0, (MAX_STEPS - 1) as isize) as usize;
+                    state.selected_step = hov_col;
+                }
+                state.focused_param = Some(resp.id);
+                step_bar_value(
+                    params,
+                    lane,
+                    state.selected_step,
+                    state.active_tab,
+                    dir,
+                    mods.shift,
+                    mods.ctrl,
+                );
             }
         }
     }
@@ -217,6 +262,15 @@ pub fn draw_bar_editor(
             }
         }
 
+        if state.focused_param == Some(resp.id) && state.selected_step == s {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(100, 200, 255)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         if playhead as usize == s {
             painter.rect_stroke(
                 egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
@@ -227,13 +281,24 @@ pub fn draw_bar_editor(
         }
     }
 
-    // Hover value / note readout
-    let hint = if let Some(pos) = resp.hover_pos() {
-        let col = (((pos.x - rect.left()) / cell_w).floor() as isize)
-            .clamp(0, (MAX_STEPS - 1) as isize) as usize;
+    kb::paint_focus_ring(ui, rect, state.focused_param == Some(resp.id));
+
+    // Hover or focused-step value / note readout
+    let readout_col = if let Some(pos) = resp.hover_pos() {
+        Some(
+            (((pos.x - rect.left()) / cell_w).floor() as isize)
+                .clamp(0, (MAX_STEPS - 1) as isize) as usize,
+        )
+    } else if state.focused_param == Some(resp.id) {
+        Some(state.selected_step)
+    } else {
+        None
+    };
+
+    let hint = if let Some(col) = readout_col {
         let step = params.seq_state.load_step(lane, col);
         match state.active_tab {
-            EditorTab::Velocity => format!("Step {}: Vel = {}", col + 1, step.velocity),
+            EditorTab::Velocity => format!("Step {}: Vel = {} (↑↓ ±1, Shift ±10)", col + 1, step.velocity),
             EditorTab::Pitch => {
                 let note = compute_midi_note(
                     lp.voice_mode.value(),
@@ -256,15 +321,15 @@ pub fn draw_bar_editor(
                     mode_note
                 )
             }
-            EditorTab::Gate => format!("Step {}: Gate = {}%", col + 1, step.gate_pct),
+            EditorTab::Gate => format!("Step {}: Gate = {}% (↑↓ ±5, Shift ±1)", col + 1, step.gate_pct),
             EditorTab::ProbCond => format!(
-                "Step {}: Prob {}% | Cond {} (Shift+Click to cycle)",
+                "Step {}: Prob {}% | Cond {} (Shift+Click/↑↓ to cycle)",
                 col + 1,
                 step.probability,
                 step.trig_cond.label()
             ),
             EditorTab::Ratchet => format!(
-                "Step {}: Ratchet x{} | Decay {:+}% (Shift+Drag for decay)",
+                "Step {}: Ratchet x{} | Decay {:+}% (Shift+Drag/↑↓ for decay)",
                 col + 1,
                 step.ratchet_count,
                 step.ratchet_decay
@@ -272,7 +337,7 @@ pub fn draw_bar_editor(
             EditorTab::CcMod => {
                 let cc = params.seq_state.load_cc_step(lane, col);
                 format!(
-                    "CC Step {}: Val = {} | Rand = ±{}",
+                    "CC Step {}: Val = {} | Rand = ±{} (Shift+↑↓ for Rand)",
                     col + 1,
                     cc.value,
                     cc.rand_depth
@@ -280,7 +345,7 @@ pub fn draw_bar_editor(
             }
         }
     } else {
-        "Drag to paint | Right-Click or Double-Click to reset".to_string()
+        "Drag to paint | ←→ Step, ↑↓ Value | Right-Click or Double-Click to reset".to_string()
     };
 
     ui.label(egui::RichText::new(hint).monospace().size(11.0).color(TEXT_MUTED));
@@ -325,6 +390,69 @@ fn apply_bar_value(
                 d.ratchet_decay = ((norm_y * 2.0 - 1.0) * 100.0).round().clamp(-100.0, 100.0) as i8;
             } else {
                 d.ratchet_count = (1.0 + norm_y * 3.0).round().clamp(1.0, 4.0) as u8;
+            }
+        }
+        EditorTab::CcMod => {}
+    }
+    params.seq_state.store_step(lane, col, d);
+}
+
+fn step_bar_value(
+    params: &PolySickParams,
+    lane: usize,
+    col: usize,
+    tab: EditorTab,
+    dir: i32,
+    shift: bool,
+    ctrl: bool,
+) {
+    if tab == EditorTab::CcMod {
+        let mut cc = params.seq_state.load_cc_step(lane, col);
+        if shift {
+            let next = (cc.rand_depth as i32 + dir * 5).clamp(0, 127) as u8;
+            cc.rand_depth = next;
+        } else {
+            let step = if ctrl { 10 } else { 1 };
+            let next = (cc.value as i32 + dir * step).clamp(0, 127) as u8;
+            cc.value = next;
+        }
+        params.seq_state.store_cc_step(lane, col, cc);
+        return;
+    }
+
+    let mut d = params.seq_state.load_step(lane, col);
+    match tab {
+        EditorTab::Velocity => {
+            let step = if shift { 10 } else { 1 };
+            d.velocity = (d.velocity as i32 + dir * step).clamp(1, 127) as u8;
+        }
+        EditorTab::Pitch => {
+            let step = if shift { 7 } else { 1 };
+            d.pitch_offset = (d.pitch_offset as i32 + dir * step).clamp(-14, 14) as i8;
+        }
+        EditorTab::Gate => {
+            let step = if shift { 1 } else { 5 };
+            d.gate_pct = (d.gate_pct as i32 + dir * step).clamp(10, 100) as u8;
+        }
+        EditorTab::ProbCond => {
+            if shift {
+                let len = TrigCondition::ALL.len() as isize;
+                let cur_idx = TrigCondition::ALL
+                    .iter()
+                    .position(|&c| c == d.trig_cond)
+                    .unwrap_or(0) as isize;
+                let next_idx = (cur_idx + dir as isize).rem_euclid(len) as usize;
+                d.trig_cond = TrigCondition::ALL[next_idx];
+            } else {
+                let step = if ctrl { 1 } else { 5 };
+                d.probability = (d.probability as i32 + dir * step).clamp(0, 100) as u8;
+            }
+        }
+        EditorTab::Ratchet => {
+            if shift {
+                d.ratchet_decay = (d.ratchet_decay as i32 + dir * 10).clamp(-100, 100) as i8;
+            } else {
+                d.ratchet_count = (d.ratchet_count as i32 + dir).clamp(1, 4) as u8;
             }
         }
         EditorTab::CcMod => {}

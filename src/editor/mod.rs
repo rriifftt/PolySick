@@ -1,5 +1,6 @@
 pub mod bar_editor;
 pub mod inspector;
+pub mod kb;
 pub mod matrix;
 pub mod top_bar;
 
@@ -50,11 +51,15 @@ pub struct LaneClipboard {
 
 pub struct EditorState {
     pub selected_lane: usize,
+    pub selected_step: usize,
     pub active_tab: EditorTab,
     pub clipboard: Option<LaneClipboard>,
     pub drag_paint_target: Option<(usize, bool)>, // (lane_idx, paint_on)
     pub window_drag: Option<(usize, WindowDragEdge)>,
     pub bar_drag_prev: Option<(usize, f32)>,      // (prev_step, prev_norm_val)
+    pub focused_param: Option<egui::Id>,
+    pub hovered_param: Option<egui::Id>,
+    pub next_hovered_param: Option<egui::Id>,
     pub last_trig_counts: [u32; NUM_LANES],
     pub trig_glow: [f32; NUM_LANES],
     pub export_bars: u32,
@@ -66,11 +71,15 @@ impl Default for EditorState {
     fn default() -> Self {
         Self {
             selected_lane: 0,
+            selected_step: 0,
             active_tab: EditorTab::Velocity,
             clipboard: None,
             drag_paint_target: None,
             window_drag: None,
             bar_drag_prev: None,
+            focused_param: None,
+            hovered_param: None,
+            next_hovered_param: None,
             last_trig_counts: [0; NUM_LANES],
             trig_glow: [0.0; NUM_LANES],
             export_bars: 4,
@@ -97,6 +106,17 @@ pub fn create(
             egui_ctx.set_visuals(visuals);
         },
         move |egui_ctx, setter, state| {
+            // Rotate per-frame hover tracking for arrow-key priority (hover overrides focus)
+            state.hovered_param = state.next_hovered_param.take();
+
+            // Escape clears focused parameter when no popup or text input is active
+            if !egui_ctx.wants_keyboard_input()
+                && !egui_ctx.memory(|m| m.any_popup_open())
+                && egui_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                state.focused_param = None;
+            }
+
             // Update LED trigger glow decay
             for lane in 0..NUM_LANES {
                 let cnt = feedback.trig_counter[lane].load(std::sync::atomic::Ordering::Relaxed);
