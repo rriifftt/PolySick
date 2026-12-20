@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use nih_plug::prelude::*;
 use nih_plug_egui::egui;
 
-use crate::editor::{EditorState, LaneClipboard, LANE_COLORS, TEXT_MUTED};
+use crate::editor::{kb, EditorState, LaneClipboard, LANE_COLORS, TEXT_MUTED};
 use crate::engine::prng::Xoshiro128PlusPlus;
 use crate::engine::transport::EngineParamsSnapshot;
 use crate::midi_export::{
@@ -54,18 +54,11 @@ pub fn draw_top_bar(
         // Global Sync Reset
         ui.label(egui::RichText::new("Sync:").color(TEXT_MUTED));
         let cur_sync = params.sync_reset.value();
-        egui::ComboBox::from_id_salt("global_sync_reset")
+        let sync_combo = egui::ComboBox::from_id_salt("global_sync_reset")
             .width(72.0)
             .selected_text(format!("{cur_sync:?}"))
             .show_ui(ui, |ui| {
-                for &opt in &[
-                    SyncReset::Free,
-                    SyncReset::Bars1,
-                    SyncReset::Bars2,
-                    SyncReset::Bars4,
-                    SyncReset::Bars8,
-                    SyncReset::Bars16,
-                ] {
+                for &opt in ALL_SYNCS {
                     let label = match opt {
                         SyncReset::Free => "Free",
                         SyncReset::Bars1 => "1 Bar",
@@ -81,11 +74,20 @@ pub fn draw_top_bar(
                     }
                 }
             });
+        kb::handle_enum_arrows(
+            ui,
+            &sync_combo.response,
+            ALL_SYNCS,
+            false,
+            &params.sync_reset,
+            setter,
+            state,
+        );
 
         // Root Key
         ui.label(egui::RichText::new("Key:").color(TEXT_MUTED));
         let cur_key = params.root_key.value();
-        egui::ComboBox::from_id_salt("global_root_key")
+        let key_combo = egui::ComboBox::from_id_salt("global_root_key")
             .width(46.0)
             .selected_text(key_label(cur_key))
             .show_ui(ui, |ui| {
@@ -97,10 +99,19 @@ pub fn draw_top_bar(
                     }
                 }
             });
+        kb::handle_enum_arrows(
+            ui,
+            &key_combo.response,
+            ALL_KEYS,
+            true,
+            &params.root_key,
+            setter,
+            state,
+        );
 
         // Scale
         let cur_scale = params.scale.value();
-        egui::ComboBox::from_id_salt("global_scale")
+        let scale_combo = egui::ComboBox::from_id_salt("global_scale")
             .width(120.0)
             .selected_text(format!("{cur_scale:?}"))
             .show_ui(ui, |ui| {
@@ -115,6 +126,15 @@ pub fn draw_top_bar(
                     }
                 }
             });
+        kb::handle_enum_arrows(
+            ui,
+            &scale_combo.response,
+            ALL_SCALES,
+            false,
+            &params.scale,
+            setter,
+            state,
+        );
 
         // Quantize Mode toggle (Deg / Snap)
         let qmode = params.scale_mode.value();
@@ -122,7 +142,10 @@ pub fn draw_top_bar(
             ScaleQuantizeMode::Degree => "Deg",
             ScaleQuantizeMode::SemitoneSnap => "Snap",
         };
-        if ui.button(qlabel).on_hover_text("Pitch Offset Mode: Degree / Semitone Snap").clicked() {
+        let q_resp = ui
+            .button(qlabel)
+            .on_hover_text("Pitch Offset Mode: Degree / Semitone Snap");
+        if q_resp.clicked() {
             let next = match qmode {
                 ScaleQuantizeMode::Degree => ScaleQuantizeMode::SemitoneSnap,
                 ScaleQuantizeMode::SemitoneSnap => ScaleQuantizeMode::Degree,
@@ -131,6 +154,15 @@ pub fn draw_top_bar(
             setter.set_parameter(&params.scale_mode, next);
             setter.end_set_parameter(&params.scale_mode);
         }
+        kb::handle_enum_arrows(
+            ui,
+            &q_resp,
+            &[ScaleQuantizeMode::Degree, ScaleQuantizeMode::SemitoneSnap],
+            true,
+            &params.scale_mode,
+            setter,
+            state,
+        );
 
         ui.separator();
 
@@ -342,6 +374,15 @@ pub fn draw_top_bar(
         );
     });
 }
+
+const ALL_SYNCS: &[SyncReset] = &[
+    SyncReset::Free,
+    SyncReset::Bars1,
+    SyncReset::Bars2,
+    SyncReset::Bars4,
+    SyncReset::Bars8,
+    SyncReset::Bars16,
+];
 
 const ALL_KEYS: &[RootKey] = &[
     RootKey::C,
