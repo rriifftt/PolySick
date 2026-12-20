@@ -1,5 +1,23 @@
-/target
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# VST3 / Plugin bundles & release archives
 *.vst3
+*.clap
 *.zip
+
+# IDE / Editor files
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
 .DS_Store
+._*
 Thumbs.db
+Desktop.ini
