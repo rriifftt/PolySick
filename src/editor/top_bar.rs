@@ -5,9 +5,12 @@ use nih_plug_egui::egui;
 
 use crate::editor::{EditorState, LaneClipboard, LANE_COLORS, TEXT_MUTED};
 use crate::engine::prng::Xoshiro128PlusPlus;
-use crate::midi_export::{export_midi_to_disk, open_export_folder, MidiExportScope};
+use crate::engine::transport::EngineParamsSnapshot;
+use crate::midi_export::{
+    export_midi_to_disk, format_lane_mask_tag, open_export_folder, MidiExportScope,
+};
 use crate::params::{MusicalScale, PolySickParams, RootKey, ScaleQuantizeMode, SyncReset};
-use crate::state::{StepData, StepState, UiFeedbackState, MAX_STEPS};
+use crate::state::{StepData, StepState, UiFeedbackState, MAX_STEPS, NUM_LANES};
 
 pub fn draw_top_bar(
     ui: &mut egui::Ui,
@@ -220,18 +223,84 @@ pub fn draw_top_bar(
                     }
                 });
                 ui.separator();
+
+                // Track selection presets (All / Single current / Audible / None)
+                ui.horizontal(|ui| {
+                    ui.label("Tracks:");
+                    if ui.small_button("All").clicked() {
+                        state.export_lanes = [true; NUM_LANES];
+                    }
+                    if ui.small_button(format!("Only T{}", sel + 1)).clicked() {
+                        state.export_lanes = [false; NUM_LANES];
+                        state.export_lanes[sel] = true;
+                    }
+                    if ui
+                        .small_button("Audible")
+                        .on_hover_text("Select currently unmuted / soloed tracks")
+                        .clicked()
+                    {
+                        let snap = EngineParamsSnapshot::from_params(params);
+                        for i in 0..NUM_LANES {
+                            state.export_lanes[i] = snap.lane_audible(i);
+                        }
+                    }
+                    if ui.small_button("None").clicked() {
+                        state.export_lanes = [false; NUM_LANES];
+                    }
+                });
+
+                // Per-track multi-select toggles (T1..T8)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for i in 0..NUM_LANES {
+                        let on = state.export_lanes[i];
+                        let accent = LANE_COLORS[i];
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("T{}", i + 1))
+                                .monospace()
+                                .size(10.5)
+                                .color(if on {
+                                    egui::Color32::BLACK
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        )
+                        .min_size(egui::vec2(24.0, 20.0))
+                        .fill(if on {
+                            accent
+                        } else {
+                            egui::Color32::from_rgb(38, 43, 52)
+                        });
+                        if ui.add(btn).clicked() {
+                            state.export_lanes[i] = !on;
+                        }
+                    }
+                });
+
+                let sel_count = state.export_lanes.iter().filter(|&&b| b).count();
+                let mask_tag = format_lane_mask_tag(&state.export_lanes);
+                ui.label(
+                    egui::RichText::new(format!("Target: {mask_tag} ({sel_count}/{NUM_LANES})"))
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+
+                ui.separator();
+
+                let merged_label = if sel_count == 1 {
+                    format!("Export {mask_tag} (.mid, 1 Clip)")
+                } else {
+                    format!("Export Merged [{mask_tag}] (.mid, 1 Clip)")
+                };
                 if ui
-                    .button(format!(
-                        "Track {} Only (.mid, 1 Clip)",
-                        sel + 1
-                    ))
+                    .add_enabled(sel_count > 0, egui::Button::new(merged_label))
                     .clicked()
                 {
                     match export_midi_to_disk(
                         params,
                         feedback,
                         state.export_bars,
-                        MidiExportScope::SelectedTrack(sel),
+                        MidiExportScope::SelectedLanesMerged(state.export_lanes),
                     ) {
                         Ok(p) => {
                             state.export_status =
@@ -241,33 +310,17 @@ pub fn draw_top_bar(
                     }
                     ui.close_menu();
                 }
+
+                let multi_label = format!("Export Multi-Ch [{mask_tag}] (.mid, Format 1)");
                 if ui
-                    .button("All Tracks Merged (.mid, Drum Rack)")
+                    .add_enabled(sel_count > 0, egui::Button::new(multi_label))
                     .clicked()
                 {
                     match export_midi_to_disk(
                         params,
                         feedback,
                         state.export_bars,
-                        MidiExportScope::AllMerged,
-                    ) {
-                        Ok(p) => {
-                            state.export_status =
-                                Some(format!("Saved: {}", p.file_name().unwrap_or_default().to_string_lossy()));
-                        }
-                        Err(e) => state.export_status = Some(e),
-                    }
-                    ui.close_menu();
-                }
-                if ui
-                    .button("All Tracks Multi-Ch (.mid, Format 1)")
-                    .clicked()
-                {
-                    match export_midi_to_disk(
-                        params,
-                        feedback,
-                        state.export_bars,
-                        MidiExportScope::AllMultiTrack,
+                        MidiExportScope::SelectedLanesMultiTrack(state.export_lanes),
                     ) {
                         Ok(p) => {
                             state.export_status =
