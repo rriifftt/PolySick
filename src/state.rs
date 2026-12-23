@@ -11,6 +11,7 @@ pub const MAX_RATCHETS: u8 = 4;
 pub const MAX_BLOCK_EVENTS: usize = 512;
 pub const MAX_LANE_TRIGGERS_PER_BLOCK: usize = 32;
 pub const CC_SMOOTH_INTERVAL_SAMPLES: u32 = 64;
+pub const NO_ACTIVE_STEP: u8 = u8::MAX;
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[repr(u8)]
@@ -439,8 +440,8 @@ impl Default for UiFeedbackState {
             is_playing: AtomicBool::new(false),
             current_bpm_x100: AtomicU32::new(12000),
             current_beat_bits: AtomicU64::new(0.0f64.to_bits()),
-            active_step: std::array::from_fn(|_| AtomicU8::new(255)),
-            active_cc_step: std::array::from_fn(|_| AtomicU8::new(255)),
+            active_step: std::array::from_fn(|_| AtomicU8::new(NO_ACTIVE_STEP)),
+            active_cc_step: std::array::from_fn(|_| AtomicU8::new(NO_ACTIVE_STEP)),
             last_trig_vel: std::array::from_fn(|_| AtomicU8::new(0)),
             trig_counter: std::array::from_fn(|_| AtomicU32::new(0)),
             last_cc_value: std::array::from_fn(|_| AtomicU8::new(0)),
@@ -451,8 +452,8 @@ impl Default for UiFeedbackState {
 impl UiFeedbackState {
     pub fn reset_playheads(&self) {
         for lane in 0..NUM_LANES {
-            self.active_step[lane].store(255, Ordering::Relaxed);
-            self.active_cc_step[lane].store(255, Ordering::Relaxed);
+            self.active_step[lane].store(NO_ACTIVE_STEP, Ordering::Relaxed);
+            self.active_cc_step[lane].store(NO_ACTIVE_STEP, Ordering::Relaxed);
         }
     }
 }

@@ -47,6 +47,17 @@ impl Default for LaneVoiceManager {
     }
 }
 
+/// Parameters for triggering a monophonic note or tie on a lane voice.
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceTrigger {
+    pub timing: u32,
+    pub channel: u8,
+    pub note: u8,
+    pub velocity: u8,
+    pub gate_samples: u64,
+    pub tied_hold: bool,
+}
+
 impl LaneVoiceManager {
     /// Immediately flushes any active note with NoteOff at `timing` and clears all pending ratchets.
     pub fn flush_all(&mut self, timing: u32, out: &mut FixedEventBuffer) {
@@ -105,39 +116,34 @@ impl LaneVoiceManager {
     pub fn trigger_on(
         &mut self,
         block_start_abs: u64,
-        timing: u32,
-        channel: u8,
-        note: u8,
-        velocity: u8,
-        gate_samples: u64,
-        tied_hold: bool,
+        trig: VoiceTrigger,
         out: &mut FixedEventBuffer,
     ) {
         // Expire any earlier NoteOff before this onset
-        let onset_abs = block_start_abs + timing as u64;
+        let onset_abs = block_start_abs + trig.timing as u64;
         self.process_expired_note_off(block_start_abs, onset_abs, true, out);
 
         // If a voice is still held, cleanly terminate it right before retriggering
         if let Some(prev) = self.active_voice.take() {
             out.push(MidiOutEvent::NoteOff {
-                timing,
+                timing: trig.timing,
                 channel: prev.channel,
                 note: prev.note,
             });
         }
 
         out.push(MidiOutEvent::NoteOn {
-            timing,
-            channel,
-            note,
-            velocity: velocity.clamp(1, 127),
+            timing: trig.timing,
+            channel: trig.channel,
+            note: trig.note,
+            velocity: trig.velocity.clamp(1, 127),
         });
 
         self.active_voice = Some(ActiveVoice {
-            channel,
-            note,
-            off_sample_abs: onset_abs + gate_samples.max(1),
-            tied_hold,
+            channel: trig.channel,
+            note: trig.note,
+            off_sample_abs: onset_abs + trig.gate_samples.max(1),
+            tied_hold: trig.tied_hold,
         });
     }
 
@@ -148,15 +154,10 @@ impl LaneVoiceManager {
     pub fn trigger_tie(
         &mut self,
         block_start_abs: u64,
-        timing: u32,
-        channel: u8,
-        note: u8,
-        velocity: u8,
-        gate_samples: u64,
-        tied_hold: bool,
+        trig: VoiceTrigger,
         out: &mut FixedEventBuffer,
     ) {
-        let onset_abs = block_start_abs + timing as u64;
+        let onset_abs = block_start_abs + trig.timing as u64;
         let Some(prev) = self.active_voice else {
             return;
         };
@@ -174,32 +175,32 @@ impl LaneVoiceManager {
             return;
         }
 
-        if prev.channel == channel && prev.note == note {
+        if prev.channel == trig.channel && prev.note == trig.note {
             // Same pitch tie: extend gate seamlessly
             self.active_voice = Some(ActiveVoice {
-                channel,
-                note,
-                off_sample_abs: onset_abs + gate_samples.max(1),
-                tied_hold,
+                channel: trig.channel,
+                note: trig.note,
+                off_sample_abs: onset_abs + trig.gate_samples.max(1),
+                tied_hold: trig.tied_hold,
             });
         } else {
             // Different pitch legato slide: NoteOn(new) BEFORE NoteOff(old) at the exact same sample offset!
             out.push(MidiOutEvent::NoteOn {
-                timing,
-                channel,
-                note,
-                velocity: velocity.clamp(1, 127),
+                timing: trig.timing,
+                channel: trig.channel,
+                note: trig.note,
+                velocity: trig.velocity.clamp(1, 127),
             });
             out.push(MidiOutEvent::NoteOff {
-                timing,
+                timing: trig.timing,
                 channel: prev.channel,
                 note: prev.note,
             });
             self.active_voice = Some(ActiveVoice {
-                channel,
-                note,
-                off_sample_abs: onset_abs + gate_samples.max(1),
-                tied_hold,
+                channel: trig.channel,
+                note: trig.note,
+                off_sample_abs: onset_abs + trig.gate_samples.max(1),
+                tied_hold: trig.tied_hold,
             });
         }
     }

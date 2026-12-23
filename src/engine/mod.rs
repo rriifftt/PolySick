@@ -11,7 +11,9 @@ use std::sync::atomic::Ordering;
 
 use crate::engine::inter_lane::{resolve_inter_lane_conditions, LaneBlockCandidates};
 use crate::engine::lane::LaneRuntime;
-use crate::engine::transport::{EngineParamsSnapshot, FixedEventBuffer, TransportSnapshot};
+use crate::engine::transport::{
+    AudioBlockInfo, BlockTiming, EngineParamsSnapshot, FixedEventBuffer, TransportSnapshot,
+};
 use crate::state::{SharedSequencerState, UiFeedbackState, NUM_LANES};
 
 const PPQ_BACKWARD_EPSILON: f64 = 1e-4;
@@ -59,12 +61,13 @@ impl SequencerEngine {
         params: &EngineParamsSnapshot,
         matrix: &SharedSequencerState,
         feedback: &UiFeedbackState,
-        sample_rate: f32,
-        num_samples: usize,
+        block: AudioBlockInfo,
         out_events: &mut FixedEventBuffer,
     ) {
         out_events.clear();
 
+        let num_samples = block.num_samples;
+        let sample_rate = block.sample_rate;
         let bpm = transport.tempo.clamp(20.0, 999.0);
         let sr = (sample_rate as f64).max(1.0);
         let delta_b = bpm / (60.0 * sr);
@@ -124,7 +127,6 @@ impl SequencerEngine {
                 self.lanes[i].on_ppq_jump(
                     &params.lanes[i],
                     block_start_beat,
-                    beats_per_bar,
                     sync_reset_beats,
                     out_events,
                 );
@@ -132,6 +134,15 @@ impl SequencerEngine {
         }
 
         let block_start_abs = self.engine_sample_pos;
+        let timing = BlockTiming {
+            block_start_beat,
+            delta_b,
+            num_samples,
+            beats_per_bar,
+            sync_reset_beats,
+            block_start_abs,
+            reset_phase: just_started || ppq_jumped,
+        };
 
         // Snapshot prior-block fire times and active gate ends for Inter-Lane Pass 2
         let mut prev_last_fire = [None; NUM_LANES];
@@ -147,11 +158,7 @@ impl SequencerEngine {
                 params,
                 matrix,
                 feedback,
-                block_start_beat,
-                delta_b,
-                num_samples,
-                beats_per_bar,
-                just_started || ppq_jumped,
+                timing,
                 out_events,
                 &mut self.candidates[i],
             );
@@ -183,10 +190,7 @@ impl SequencerEngine {
                 audible,
                 matrix,
                 feedback,
-                block_start_beat,
-                delta_b,
-                num_samples,
-                sync_reset_beats,
+                timing,
                 out_events,
             );
         }
@@ -230,7 +234,17 @@ mod tests {
                 time_sig_numerator: 4,
                 time_sig_denominator: 4,
             };
-            engine.process_block(&transport, params, matrix, &feedback, sr, n, &mut buf);
+            engine.process_block(
+                &transport,
+                params,
+                matrix,
+                &feedback,
+                AudioBlockInfo {
+                    sample_rate: sr,
+                    num_samples: n,
+                },
+                &mut buf,
+            );
             for &ev in buf.as_slice() {
                 recorded.push((pos as u64 + ev.timing() as u64, ev));
             }
@@ -310,10 +324,12 @@ mod tests {
         s1.pitch_offset = 4; // different pitch
         matrix.store_step(0, 1, s1);
 
-        let mut params = EngineParamsSnapshot::default();
+        let mut params = EngineParamsSnapshot {
+            scale: crate::params::MusicalScale::Chromatic,
+            ..Default::default()
+        };
         params.lanes[0].voice_mode = LaneVoiceMode::Synth;
         params.lanes[0].root_note = 48; // C2
-        params.scale = crate::params::MusicalScale::Chromatic;
 
         let mut engine = SequencerEngine::new();
         let evs = run_sim(&mut engine, &params, &matrix, 48_000.0, 120.0, 12_000, 256);
@@ -340,13 +356,19 @@ mod tests {
         // Also put a note right near end of bar 4 (step 15)
         matrix.store_step(0, 15, s0);
 
-        let mut params = EngineParamsSnapshot::default();
-        params.sync_reset = SyncReset::Bars4;
+        let mut params = EngineParamsSnapshot {
+            sync_reset: SyncReset::Bars4,
+            ..Default::default()
+        };
         params.lanes[0].root_note = 60;
 
         let feedback = UiFeedbackState::default();
         let mut engine = SequencerEngine::new();
         let mut buf = FixedEventBuffer::new();
+        let block = AudioBlockInfo {
+            sample_rate: 48_000.0,
+            num_samples: 256,
+        };
 
         // Block 1: near end of 4th bar (beat 15.75 -> triggers step 15, note 60 is now sounding!)
         let t1 = TransportSnapshot {
@@ -356,7 +378,7 @@ mod tests {
             time_sig_numerator: 4,
             time_sig_denominator: 4,
         };
-        engine.process_block(&t1, &params, &matrix, &feedback, 48_000.0, 256, &mut buf);
+        engine.process_block(&t1, &params, &matrix, &feedback, block, &mut buf);
         assert!(buf.as_slice().iter().any(|e| matches!(e, MidiOutEvent::NoteOn { note: 60, .. })));
 
         // Block 2: DAW loops back to beat 0.00 while playing remains true!
@@ -367,7 +389,7 @@ mod tests {
             time_sig_numerator: 4,
             time_sig_denominator: 4,
         };
-        engine.process_block(&t2, &params, &matrix, &feedback, 48_000.0, 256, &mut buf);
+        engine.process_block(&t2, &params, &matrix, &feedback, block, &mut buf);
 
         // Must immediately emit NoteOff(60) at timing == 0 BEFORE new NoteOn(60) at timing == 0!
         let evs = buf.as_slice();
@@ -427,8 +449,10 @@ mod tests {
             matrix.store_step(0, s, d);
         }
 
-        let mut params = EngineParamsSnapshot::default();
-        params.sync_reset = SyncReset::Free;
+        let mut params = EngineParamsSnapshot {
+            sync_reset: SyncReset::Free,
+            ..Default::default()
+        };
         params.lanes[0].clock_div = ClockDivision::Mult1; // 0.25 beats
         params.lanes[0].root_note = 60;
 
@@ -450,7 +474,17 @@ mod tests {
                 time_sig_numerator: 4,
                 time_sig_denominator: 4,
             };
-            engine.process_block(&tr, &params, &matrix, &feedback, sr, n, &mut buf);
+            engine.process_block(
+                &tr,
+                &params,
+                &matrix,
+                &feedback,
+                AudioBlockInfo {
+                    sample_rate: sr,
+                    num_samples: n,
+                },
+                &mut buf,
+            );
             pos += n;
         }
 
@@ -467,7 +501,17 @@ mod tests {
                 time_sig_numerator: 4,
                 time_sig_denominator: 4,
             };
-            engine.process_block(&tr, &params, &matrix, &feedback, sr, n, &mut buf);
+            engine.process_block(
+                &tr,
+                &params,
+                &matrix,
+                &feedback,
+                AudioBlockInfo {
+                    sample_rate: sr,
+                    num_samples: n,
+                },
+                &mut buf,
+            );
             for &e in buf.as_slice() {
                 if matches!(e, MidiOutEvent::NoteOn { .. }) {
                     note_on_samples.push(pos as u64 + e.timing() as u64);
@@ -489,7 +533,17 @@ mod tests {
             time_sig_numerator: 4,
             time_sig_denominator: 4,
         };
-        engine.process_block(&tr, &params, &matrix, &feedback, sr, 256, &mut buf);
+        engine.process_block(
+            &tr,
+            &params,
+            &matrix,
+            &feedback,
+            AudioBlockInfo {
+                sample_rate: sr,
+                num_samples: 256,
+            },
+            &mut buf,
+        );
         for &e in buf.as_slice() {
             if matches!(e, MidiOutEvent::NoteOn { .. }) {
                 after_fast.push(e.timing());

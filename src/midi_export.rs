@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use crate::engine::transport::{
-    EngineParamsSnapshot, FixedEventBuffer, MidiOutEvent, TransportSnapshot,
+    AudioBlockInfo, EngineParamsSnapshot, FixedEventBuffer, MidiOutEvent, TransportSnapshot,
 };
 use crate::engine::SequencerEngine;
 use crate::params::PolySickParams;
@@ -23,6 +23,64 @@ pub enum MidiExportScope {
     SelectedLanesMerged([bool; NUM_LANES]),
     /// Multi-track Format 1: chosen lanes split by MIDI channel
     SelectedLanesMultiTrack([bool; NUM_LANES]),
+}
+
+impl MidiExportScope {
+    #[inline]
+    fn is_multi_track(self) -> bool {
+        matches!(
+            self,
+            Self::AllMultiTrack | Self::SelectedLanesMultiTrack(_)
+        )
+    }
+
+    /// Returns `Some(mask)` when the scope explicitly overrides lane Mute/Solo states.
+    fn override_lane_mask(self) -> Option<[bool; NUM_LANES]> {
+        match self {
+            Self::SelectedTrack(sel) => Some(std::array::from_fn(|i| i == sel)),
+            Self::SelectedLanesMerged(mask) | Self::SelectedLanesMultiTrack(mask) => Some(mask),
+            Self::AllMerged | Self::AllMultiTrack => None,
+        }
+    }
+
+    fn apply_to_snapshot(self, snap: &mut EngineParamsSnapshot) {
+        if let Some(mask) = self.override_lane_mask() {
+            for (lane, &on) in snap.lanes.iter_mut().zip(mask.iter()) {
+                lane.solo = on;
+                lane.mute = !on;
+            }
+        }
+    }
+
+    fn single_track_name(self) -> String {
+        match self {
+            Self::SelectedTrack(sel) => format!("PolySick Track {}", sel + 1),
+            Self::AllMerged => "PolySick All".to_string(),
+            Self::SelectedLanesMerged(mask) => {
+                format!("PolySick {}", format_lane_mask_tag(&mask))
+            }
+            Self::AllMultiTrack | Self::SelectedLanesMultiTrack(_) => "PolySick".to_string(),
+        }
+    }
+
+    fn filename_tag(self) -> String {
+        match self {
+            Self::SelectedTrack(sel) => format!("T{}", sel + 1),
+            Self::AllMerged => "Merged".to_string(),
+            Self::AllMultiTrack => "MultiCh".to_string(),
+            Self::SelectedLanesMerged(mask) => {
+                let tag = format_lane_mask_tag(&mask);
+                if mask.iter().filter(|&&on| on).count() == 1 {
+                    tag
+                } else {
+                    format!("{tag}_Merged")
+                }
+            }
+            Self::SelectedLanesMultiTrack(mask) => {
+                format!("{}_MultiCh", format_lane_mask_tag(&mask))
+            }
+        }
+    }
 }
 
 /// Formats a compact filename/track tag for a lane selection mask (e.g. "All", "T3", "T1-2-5").
@@ -49,6 +107,60 @@ struct RawMidiEvent {
     len: u8,
 }
 
+fn encode_midi_out_event(
+    ev: MidiOutEvent,
+    tick: u32,
+    open_notes: &mut [[bool; 128]; 16],
+) -> (u8, RawMidiEvent) {
+    match ev {
+        MidiOutEvent::NoteOn {
+            channel,
+            note,
+            velocity,
+            ..
+        } => {
+            let ch = channel & 0x0F;
+            let note = note & 0x7F;
+            open_notes[ch as usize][note as usize] = true;
+            (
+                ch,
+                RawMidiEvent {
+                    tick,
+                    bytes: [0x90 | ch, note, velocity.clamp(1, 127)],
+                    len: 3,
+                },
+            )
+        }
+        MidiOutEvent::NoteOff { channel, note, .. } => {
+            let ch = channel & 0x0F;
+            let note = note & 0x7F;
+            open_notes[ch as usize][note as usize] = false;
+            (
+                ch,
+                RawMidiEvent {
+                    tick,
+                    bytes: [0x80 | ch, note, 0],
+                    len: 3,
+                },
+            )
+        }
+        MidiOutEvent::MidiCC {
+            channel, cc, value, ..
+        } => {
+            let ch = channel & 0x0F;
+            let val7 = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
+            (
+                ch,
+                RawMidiEvent {
+                    tick,
+                    bytes: [0xB0 | ch, cc & 0x7F, val7 & 0x7F],
+                    len: 3,
+                },
+            )
+        }
+    }
+}
+
 /// Renders `bars` bars offline using `SequencerEngine` and encodes a Standard MIDI File (.mid)
 pub fn render_midi_bytes(
     params: &PolySickParams,
@@ -63,22 +175,7 @@ pub fn render_midi_bytes(
     let total_ticks = (total_beats * MIDI_PPQ as f64).round() as u32;
 
     let mut snap = EngineParamsSnapshot::from_params(params);
-    match scope {
-        MidiExportScope::SelectedTrack(sel) => {
-            for i in 0..NUM_LANES {
-                snap.lanes[i].solo = i == sel;
-                snap.lanes[i].mute = i != sel;
-            }
-        }
-        MidiExportScope::SelectedLanesMerged(mask)
-        | MidiExportScope::SelectedLanesMultiTrack(mask) => {
-            for i in 0..NUM_LANES {
-                snap.lanes[i].solo = mask[i];
-                snap.lanes[i].mute = !mask[i];
-            }
-        }
-        MidiExportScope::AllMerged | MidiExportScope::AllMultiTrack => {}
-    }
+    scope.apply_to_snapshot(&mut snap);
 
     // Offline render at 48 kHz in 256-sample blocks so all timing/ratchet/CC/inter-lane logic is 100% identical to live playback
     let sr = 48_000.0_f32;
@@ -90,10 +187,7 @@ pub fn render_midi_bytes(
     let mut ev_buf = FixedEventBuffer::new();
 
     // Collect events bucketed by MIDI channel (or track)
-    let is_multi_track = matches!(
-        scope,
-        MidiExportScope::AllMultiTrack | MidiExportScope::SelectedLanesMultiTrack(_)
-    );
+    let is_multi_track = scope.is_multi_track();
     let mut lane_events: Vec<Vec<RawMidiEvent>> = if is_multi_track {
         vec![Vec::new(); 16]
     } else {
@@ -101,7 +195,7 @@ pub fn render_midi_bytes(
     };
 
     // Track active notes per channel to ensure clean NoteOff at clip end (prevents hanging clips in Ableton)
-    let mut open_notes: [[bool; 128]; 16] = [[false; 128]; 16];
+    let mut open_notes = [[false; 128]; 16];
 
     let mut pos = 0usize;
     while pos < total_samples {
@@ -118,8 +212,10 @@ pub fn render_midi_bytes(
             &snap,
             &params.seq_state,
             &dummy_feedback,
-            sr,
-            n,
+            AudioBlockInfo {
+                sample_rate: sr,
+                num_samples: n,
+            },
             &mut ev_buf,
         );
 
@@ -128,122 +224,49 @@ pub fn render_midi_bytes(
             let beat = (abs_sample as f64) * delta_b;
             let tick = ((beat * MIDI_PPQ as f64).round() as u32).min(total_ticks);
 
-            let (ch, raw) = match ev {
-                MidiOutEvent::NoteOn {
-                    channel,
-                    note,
-                    velocity,
-                    ..
-                } => {
-                    let ch = channel & 0x0F;
-                    let note = note & 0x7F;
-                    open_notes[ch as usize][note as usize] = true;
-                    (
-                        ch,
-                        RawMidiEvent {
-                            tick,
-                            bytes: [0x90 | ch, note, velocity.clamp(1, 127)],
-                            len: 3,
-                        },
-                    )
-                }
-                MidiOutEvent::NoteOff { channel, note, .. } => {
-                    let ch = channel & 0x0F;
-                    let note = note & 0x7F;
-                    open_notes[ch as usize][note as usize] = false;
-                    (
-                        ch,
-                        RawMidiEvent {
-                            tick,
-                            bytes: [0x80 | ch, note, 0],
-                            len: 3,
-                        },
-                    )
-                }
-                MidiOutEvent::MidiCC {
-                    channel, cc, value, ..
-                } => {
-                    let ch = channel & 0x0F;
-                    let val7 = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
-                    (
-                        ch,
-                        RawMidiEvent {
-                            tick,
-                            bytes: [0xB0 | ch, cc & 0x7F, val7 & 0x7F],
-                            len: 3,
-                        },
-                    )
-                }
-            };
-
-            if is_multi_track {
-                lane_events[ch as usize].push(raw);
-            } else {
-                lane_events[0].push(raw);
-            }
+            let (ch, raw) = encode_midi_out_event(ev, tick, &mut open_notes);
+            let bucket = if is_multi_track { ch as usize } else { 0 };
+            lane_events[bucket].push(raw);
         }
         pos += n;
     }
 
     // Close any still-open notes cleanly at total_ticks so Ableton Live clip loops seamlessly
-    for ch in 0..16u8 {
-        for note in 0..128u8 {
-            if open_notes[ch as usize][note as usize] {
+    for (ch_idx, notes) in open_notes.iter().enumerate() {
+        let ch = ch_idx as u8;
+        for (note_idx, &is_open) in notes.iter().enumerate() {
+            if is_open {
                 let off = RawMidiEvent {
                     tick: total_ticks,
-                    bytes: [0x80 | ch, note, 0],
+                    bytes: [0x80 | ch, note_idx as u8, 0],
                     len: 3,
                 };
-                if is_multi_track {
-                    lane_events[ch as usize].push(off);
-                } else {
-                    lane_events[0].push(off);
-                }
+                let bucket = if is_multi_track { ch_idx } else { 0 };
+                lane_events[bucket].push(off);
             }
         }
     }
 
-    match scope {
-        MidiExportScope::AllMultiTrack | MidiExportScope::SelectedLanesMultiTrack(_) => {
-            let mut tracks: Vec<Vec<u8>> = Vec::new();
-            tracks.push(build_tempo_track(bpm));
-            for (ch, mut evs) in lane_events.into_iter().enumerate() {
-                if !evs.is_empty() {
-                    evs.sort_by_key(|e| e.tick);
-                    tracks.push(build_note_track(
-                        &format!("PolySick Ch {}", ch + 1),
-                        &evs,
-                        total_ticks,
-                    ));
-                }
+    if is_multi_track {
+        let mut tracks: Vec<Vec<u8>> = Vec::new();
+        tracks.push(build_tempo_track(bpm));
+        for (ch, mut evs) in lane_events.into_iter().enumerate() {
+            if !evs.is_empty() {
+                evs.sort_by_key(|e| e.tick);
+                tracks.push(build_track(
+                    &format!("PolySick Ch {}", ch + 1),
+                    None,
+                    &evs,
+                    total_ticks,
+                ));
             }
-            encode_smf(1, MIDI_PPQ, &tracks)
         }
-        MidiExportScope::SelectedTrack(sel) => {
-            let mut evs = lane_events.remove(0);
-            evs.sort_by_key(|e| e.tick);
-            let track = build_single_track_with_tempo(
-                &format!("PolySick Track {}", sel + 1),
-                bpm,
-                &evs,
-                total_ticks,
-            );
-            encode_smf(0, MIDI_PPQ, &[track])
-        }
-        MidiExportScope::AllMerged => {
-            let mut evs = lane_events.remove(0);
-            evs.sort_by_key(|e| e.tick);
-            let track = build_single_track_with_tempo("PolySick All", bpm, &evs, total_ticks);
-            encode_smf(0, MIDI_PPQ, &[track])
-        }
-        MidiExportScope::SelectedLanesMerged(mask) => {
-            let mut evs = lane_events.remove(0);
-            evs.sort_by_key(|e| e.tick);
-            let tag = format_lane_mask_tag(&mask);
-            let track =
-                build_single_track_with_tempo(&format!("PolySick {tag}"), bpm, &evs, total_ticks);
-            encode_smf(0, MIDI_PPQ, &[track])
-        }
+        encode_smf(1, MIDI_PPQ, &tracks)
+    } else {
+        let mut evs = lane_events.remove(0);
+        evs.sort_by_key(|e| e.tick);
+        let track = build_track(&scope.single_track_name(), Some(bpm), &evs, total_ticks);
+        encode_smf(0, MIDI_PPQ, &[track])
     }
 }
 
@@ -277,24 +300,7 @@ pub fn export_midi_to_disk(
     let dir = export_directory();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create export dir: {e}"))?;
 
-    let scope_tag = match scope {
-        MidiExportScope::SelectedTrack(sel) => format!("T{}", sel + 1),
-        MidiExportScope::AllMerged => "Merged".to_string(),
-        MidiExportScope::AllMultiTrack => "MultiCh".to_string(),
-        MidiExportScope::SelectedLanesMerged(mask) => {
-            let tag = format_lane_mask_tag(&mask);
-            let count = mask.iter().filter(|&&on| on).count();
-            if count == 1 {
-                tag
-            } else {
-                format!("{tag}_Merged")
-            }
-        }
-        MidiExportScope::SelectedLanesMultiTrack(mask) => {
-            let tag = format_lane_mask_tag(&mask);
-            format!("{tag}_MultiCh")
-        }
-    };
+    let scope_tag = scope.filename_tag();
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -373,31 +379,12 @@ fn build_tempo_track(bpm: f64) -> Vec<u8> {
     data
 }
 
-fn build_note_track(name: &str, events: &[RawMidiEvent], end_tick: u32) -> Vec<u8> {
+fn build_track(name: &str, tempo_bpm: Option<f64>, events: &[RawMidiEvent], end_tick: u32) -> Vec<u8> {
     let mut data = Vec::new();
     push_track_name(&mut data, name);
-    let mut last_tick = 0u32;
-    for ev in events {
-        let delta = ev.tick.saturating_sub(last_tick);
-        write_vlq(&mut data, delta);
-        data.extend_from_slice(&ev.bytes[..ev.len as usize]);
-        last_tick = ev.tick;
+    if let Some(bpm) = tempo_bpm {
+        push_tempo_and_timesig(&mut data, bpm);
     }
-    let tail = end_tick.saturating_sub(last_tick);
-    write_vlq(&mut data, tail);
-    data.extend_from_slice(&[0xFF, 0x2F, 0x00]); // End of Track
-    data
-}
-
-fn build_single_track_with_tempo(
-    name: &str,
-    bpm: f64,
-    events: &[RawMidiEvent],
-    end_tick: u32,
-) -> Vec<u8> {
-    let mut data = Vec::new();
-    push_track_name(&mut data, name);
-    push_tempo_and_timesig(&mut data, bpm);
     let mut last_tick = 0u32;
     for ev in events {
         let delta = ev.tick.saturating_sub(last_tick);
@@ -477,7 +464,8 @@ mod tests {
         mask[2] = true;
         assert_eq!(format_lane_mask_tag(&mask), "T1-3");
 
-        let merged = render_midi_bytes(&params, 120.0, 1, MidiExportScope::SelectedLanesMerged(mask));
+        let merged =
+            render_midi_bytes(&params, 120.0, 1, MidiExportScope::SelectedLanesMerged(mask));
         assert!(has_note_on(&merged, 36), "Track 1 (36) should be exported");
         assert!(!has_note_on(&merged, 38), "Track 2 (38) must NOT be exported");
         assert!(has_note_on(&merged, 42), "Track 3 (42) should be exported");
@@ -492,6 +480,13 @@ mod tests {
         assert!(!has_note_on(&single_bytes, 36));
         assert!(has_note_on(&single_bytes, 38));
         assert!(!has_note_on(&single_bytes, 42));
+
+        // Legacy SelectedTrack(1) matches single-lane mask for Track 2
+        let legacy_single =
+            render_midi_bytes(&params, 120.0, 1, MidiExportScope::SelectedTrack(1));
+        assert!(!has_note_on(&legacy_single, 36));
+        assert!(has_note_on(&legacy_single, 38));
+        assert!(!has_note_on(&legacy_single, 42));
 
         // All tracks tag
         assert_eq!(format_lane_mask_tag(&[true; NUM_LANES]), "All");

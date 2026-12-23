@@ -4,10 +4,21 @@ use crate::engine::cc_mod::CcModRuntime;
 use crate::engine::inter_lane::{LaneBlockCandidates, TriggerCandidate};
 use crate::engine::prng::Xoshiro128PlusPlus;
 use crate::engine::scale::compute_midi_note;
-use crate::engine::transport::{EngineParamsSnapshot, FixedEventBuffer, LaneParamsSnapshot};
-use crate::engine::voice::{LaneVoiceManager, PendingRatchet};
+use crate::engine::transport::{
+    BlockTiming, EngineParamsSnapshot, FixedEventBuffer, LaneParamsSnapshot,
+};
+use crate::engine::voice::{LaneVoiceManager, PendingRatchet, VoiceTrigger};
 use crate::params::PlayDirection;
 use crate::state::{SharedSequencerState, StepData, StepState, TrigCondition, UiFeedbackState};
+
+struct PulseEvalContext<'a> {
+    params: &'a EngineParamsSnapshot,
+    lp: &'a LaneParamsSnapshot,
+    audible: bool,
+    matrix: &'a SharedSequencerState,
+    feedback: &'a UiFeedbackState,
+    delta_b: f64,
+}
 
 pub struct LaneRuntime {
     pub lane_idx: usize,
@@ -85,18 +96,7 @@ impl LaneRuntime {
         if sync_reset_beats.is_none() {
             // Anchor Free mode cleanly to DAW timeline at transport start
             self.free_grid_origin = 0.0;
-            let p_est = ((start_beat - lp.micro_shift * step_beats) / step_beats)
-                .floor()
-                .max(0.0) as u64;
-            let mut p = p_est;
-            // Walk forward if p is already strictly before start_beat (except p==0 with negative shift at beat 0)
-            while p < p_est + 4 {
-                let t = pulse_beat(0.0, p, step_beats, lp.swing, lp.micro_shift);
-                if t >= start_beat - 1e-9 || (p == 0 && start_beat <= 1e-6 && lp.micro_shift < 0.0) {
-                    break;
-                }
-                p += 1;
-            }
+            let p = find_next_free_pulse(0.0, start_beat, step_beats, lp, true);
             self.free_next_grid_pulse = p;
             self.free_seq_counter = p;
         }
@@ -107,7 +107,6 @@ impl LaneRuntime {
         &mut self,
         lp: &LaneParamsSnapshot,
         new_beat: f64,
-        beats_per_bar: f64,
         sync_reset_beats: Option<f64>,
         out: &mut FixedEventBuffer,
     ) {
@@ -118,8 +117,6 @@ impl LaneRuntime {
         self.last_fired_key = None;
 
         let (s_min, _, _) = lp.normalized_window();
-        let _ = beats_per_bar;
-
         if sync_reset_beats.is_some() {
             // SyncReset mode: reset Brownian walker to start on jump
             self.brownian_pos = s_min;
@@ -138,39 +135,13 @@ impl LaneRuntime {
         seq_pulse: u64,
     ) -> (usize, u64) {
         let (s_min, s_max, len) = lp.normalized_window();
-        if len <= 1 {
-            return (s_min, seq_pulse);
+        if let Some(res) = deterministic_step_for_pulse(lp.direction, s_min, s_max, len, seq_pulse)
+        {
+            return res;
         }
+
         let l = len as u64;
         match lp.direction {
-            PlayDirection::Forward => {
-                let idx = s_min + (seq_pulse % l) as usize;
-                (idx, seq_pulse / l)
-            }
-            PlayDirection::Reverse => {
-                let idx = s_max - (seq_pulse % l) as usize;
-                (idx, seq_pulse / l)
-            }
-            PlayDirection::Pendulum => {
-                let period = 2 * l - 2;
-                let k = seq_pulse % period;
-                let idx = if k < l {
-                    s_min + k as usize
-                } else {
-                    s_max - (k - l + 1) as usize
-                };
-                (idx, seq_pulse / period)
-            }
-            PlayDirection::PendulumRepeat => {
-                let period = 2 * l;
-                let k = seq_pulse % period;
-                let idx = if k < l {
-                    s_min + k as usize
-                } else {
-                    s_max - (k - l) as usize
-                };
-                (idx, seq_pulse / period)
-            }
             PlayDirection::Random => {
                 let idx = s_min + self.prng.next_bounded(len);
                 (idx, seq_pulse / l)
@@ -186,6 +157,7 @@ impl LaneRuntime {
                 self.brownian_pos = s_min + next_rel;
                 (current, seq_pulse / l)
             }
+            _ => unreachable!("deterministic directions handled above"),
         }
     }
 
@@ -198,34 +170,9 @@ impl LaneRuntime {
         matrix: &SharedSequencerState,
     ) -> bool {
         let (s_min, s_max, len) = lp.normalized_window();
-        if len <= 1 {
-            return matrix.load_step(self.lane_idx, s_min).state == StepState::Tie;
-        }
-        let l = len as u64;
-        let next_idx = match lp.direction {
-            PlayDirection::Forward => Some(s_min + (next_seq_pulse % l) as usize),
-            PlayDirection::Reverse => Some(s_max - (next_seq_pulse % l) as usize),
-            PlayDirection::Pendulum => {
-                let period = 2 * l - 2;
-                let k = next_seq_pulse % period;
-                Some(if k < l {
-                    s_min + k as usize
-                } else {
-                    s_max - (k - l + 1) as usize
-                })
-            }
-            PlayDirection::PendulumRepeat => {
-                let period = 2 * l;
-                let k = next_seq_pulse % period;
-                Some(if k < l {
-                    s_min + k as usize
-                } else {
-                    s_max - (k - l) as usize
-                })
-            }
-            PlayDirection::Random | PlayDirection::Brownian => None,
-        };
-        if let Some(idx) = next_idx {
+        if let Some((idx, _)) =
+            deterministic_step_for_pulse(lp.direction, s_min, s_max, len, next_seq_pulse)
+        {
             matrix.load_step(self.lane_idx, idx).state == StepState::Tie
         } else {
             false
@@ -233,12 +180,7 @@ impl LaneRuntime {
     }
 
     #[inline]
-    fn evaluate_condition(
-        &mut self,
-        step: StepData,
-        loop_iter: u64,
-        global_fill: bool,
-    ) -> bool {
+    fn evaluate_condition(&mut self, step: StepData, loop_iter: u64, global_fill: bool) -> bool {
         match step.trig_cond {
             TrigCondition::Probability => self.prng.chance_pct(step.probability),
             TrigCondition::First => loop_iter == 0,
@@ -247,16 +189,16 @@ impl LaneRuntime {
             TrigCondition::NotFill => !global_fill,
             TrigCondition::Prev => self.prev_step_fired,
             TrigCondition::NotPrev => !self.prev_step_fired,
-            TrigCondition::Ratio1_2 => (loop_iter % 2) == 0,
+            TrigCondition::Ratio1_2 => loop_iter.is_multiple_of(2),
             TrigCondition::Ratio2_2 => (loop_iter % 2) == 1,
-            TrigCondition::Ratio1_3 => (loop_iter % 3) == 0,
+            TrigCondition::Ratio1_3 => loop_iter.is_multiple_of(3),
             TrigCondition::Ratio2_3 => (loop_iter % 3) == 1,
             TrigCondition::Ratio3_3 => (loop_iter % 3) == 2,
-            TrigCondition::Ratio1_4 => (loop_iter % 4) == 0,
+            TrigCondition::Ratio1_4 => loop_iter.is_multiple_of(4),
             TrigCondition::Ratio2_4 => (loop_iter % 4) == 1,
             TrigCondition::Ratio3_4 => (loop_iter % 4) == 2,
             TrigCondition::Ratio4_4 => (loop_iter % 4) == 3,
-            TrigCondition::Ratio1_8 => (loop_iter % 8) == 0,
+            TrigCondition::Ratio1_8 => loop_iter.is_multiple_of(8),
             TrigCondition::Ratio2_8 => (loop_iter % 8) == 1,
             TrigCondition::Ratio4_8 => (loop_iter % 8) == 3,
             TrigCondition::Ratio8_8 => (loop_iter % 8) == 7,
@@ -269,11 +211,7 @@ impl LaneRuntime {
         params: &EngineParamsSnapshot,
         matrix: &SharedSequencerState,
         feedback: &UiFeedbackState,
-        block_start_beat: f64,
-        delta_b: f64,
-        num_samples: usize,
-        beats_per_bar: f64,
-        just_started: bool,
+        timing: BlockTiming,
         out_flush: &mut FixedEventBuffer,
         candidates: &mut LaneBlockCandidates,
     ) {
@@ -288,184 +226,192 @@ impl LaneRuntime {
         self.was_audible = audible;
         self.prev_channel = lp.midi_channel;
 
-        if num_samples == 0 || delta_b <= 0.0 {
+        if timing.num_samples == 0 || timing.delta_b <= 0.0 {
             return;
         }
 
-        let step_beats = lp.step_beats(beats_per_bar);
-        let block_end_beat = block_start_beat + (num_samples as f64) * delta_b;
+        let step_beats = lp.step_beats(timing.beats_per_bar);
+        let block_end_beat = timing.block_start_beat + (timing.num_samples as f64) * timing.delta_b;
 
         // Re-anchor grid phase smoothly if step_beats changed mid-playback (e.g. ClockDiv x1 -> /4)
-        if !just_started && (step_beats - self.prev_step_beats).abs() > 1e-9 {
+        if !timing.reset_phase && (step_beats - self.prev_step_beats).abs() > 1e-9 {
             self.last_fired_key = None;
-            if params.sync_reset.bars().is_none() {
-                if block_start_beat < self.free_grid_origin {
-                    self.free_grid_origin = block_start_beat;
+            if timing.sync_reset_beats.is_none() {
+                if timing.block_start_beat < self.free_grid_origin {
+                    self.free_grid_origin = timing.block_start_beat;
                     self.free_next_grid_pulse = 0;
                 } else {
-                    let rel = block_start_beat - self.free_grid_origin;
-                    let mut p = ((rel - lp.micro_shift * step_beats) / step_beats)
-                        .floor()
-                        .max(0.0) as u64;
-                    let p_limit = p.saturating_add(4);
-                    while p < p_limit {
-                        let t = pulse_beat(
-                            self.free_grid_origin,
-                            p,
-                            step_beats,
-                            lp.swing,
-                            lp.micro_shift,
-                        );
-                        if t >= block_start_beat - 1e-9 {
-                            break;
-                        }
-                        p += 1;
-                    }
-                    self.free_next_grid_pulse = p;
+                    self.free_next_grid_pulse = find_next_free_pulse(
+                        self.free_grid_origin,
+                        timing.block_start_beat,
+                        step_beats,
+                        lp,
+                        false,
+                    );
                 }
             }
         }
         self.prev_step_beats = step_beats;
 
-        if let Some(bars) = params.sync_reset.bars() {
-            let reset_beats = bars * beats_per_bar;
-            let min_cycle = (block_start_beat / reset_beats).floor().max(0.0) as u64;
-            let lookahead_beat = block_end_beat - lp.micro_shift.min(0.0) * step_beats;
-            let max_cycle = (lookahead_beat / reset_beats).floor().max(0.0) as u64;
+        let eval_ctx = PulseEvalContext {
+            params,
+            lp,
+            audible,
+            matrix,
+            feedback,
+            delta_b: timing.delta_b,
+        };
 
-            for cycle in min_cycle..=max_cycle {
-                let cycle_origin = (cycle as f64) * reset_beats;
-                let next_cycle_origin = ((cycle + 1) as f64) * reset_beats;
-
-                // Estimate first pulse in this cycle that could fall in [block_start_beat, block_end_beat)
-                let est_p = ((block_start_beat - cycle_origin) / step_beats - 1.5)
-                    .floor()
-                    .max(0.0) as u64;
-
-                let mut p = est_p;
-                loop {
-                    // Stop if this pulse's nominal position belongs to the next reset cycle
-                    if cycle_origin + (p as f64) * step_beats >= next_cycle_origin - 1e-9 {
-                        break;
-                    }
-
-                    let mut t = pulse_beat(cycle_origin, p, step_beats, lp.swing, lp.micro_shift);
-                    if just_started && p == 0 && t < block_start_beat && (block_start_beat - t) <= (-lp.micro_shift * step_beats + 1e-6) {
-                        t = block_start_beat;
-                    }
-
-                    let rel_samples = ((t - block_start_beat) / delta_b).round() as i64;
-                    if rel_samples >= num_samples as i64 {
-                        break;
-                    }
-
-                    if rel_samples >= 0 || (just_started && p == 0 && t >= block_start_beat - 1e-9) {
-                        let key = (cycle, p);
-                        if self.last_fired_key != Some(key) {
-                            // Reset Brownian walker on sync cycle boundary p == 0
-                            if p == 0 {
-                                let (s_min, _, _) = lp.normalized_window();
-                                self.brownian_pos = s_min;
-                            }
-                            self.last_fired_key = Some(key);
-                            let timing = rel_samples.clamp(0, (num_samples - 1) as i64) as u32;
-                            let ioi_beats = pulse_ioi_beats(p, step_beats, lp.swing);
-                            self.evaluate_pulse_candidate(
-                                params,
-                                lp,
-                                audible,
-                                matrix,
-                                feedback,
-                                p,
-                                timing,
-                                ioi_beats,
-                                delta_b,
-                                candidates,
-                            );
-                        }
-                    }
-
-                    p += 1;
-                    if p > est_p + 64 {
-                        break;
-                    }
-                }
-            }
+        if let Some(reset_beats) = timing.sync_reset_beats {
+            self.collect_sync_reset_pulses(
+                &eval_ctx,
+                timing,
+                block_end_beat,
+                step_beats,
+                reset_beats,
+                candidates,
+            );
         } else {
-            // SyncReset::Free mode
-            let mut guard = 0usize;
-            while guard < 64 {
-                guard += 1;
-                let p = self.free_next_grid_pulse;
-                let mut t = pulse_beat(
-                    self.free_grid_origin,
-                    p,
-                    step_beats,
-                    lp.swing,
-                    lp.micro_shift,
-                );
-                if (just_started || p == 0) && t < block_start_beat && (block_start_beat - t) <= (-lp.micro_shift * step_beats + 1e-6) {
-                    t = block_start_beat;
-                }
+            self.collect_free_pulses(&eval_ctx, timing, step_beats, candidates);
+        }
+    }
 
-                let rel_samples = ((t - block_start_beat) / delta_b).round() as i64;
-                if rel_samples >= num_samples as i64 {
+    fn collect_sync_reset_pulses(
+        &mut self,
+        ctx: &PulseEvalContext<'_>,
+        timing: BlockTiming,
+        block_end_beat: f64,
+        step_beats: f64,
+        reset_beats: f64,
+        candidates: &mut LaneBlockCandidates,
+    ) {
+        let lp = ctx.lp;
+        let min_cycle = (timing.block_start_beat / reset_beats).floor().max(0.0) as u64;
+        let lookahead_beat = block_end_beat - lp.micro_shift.min(0.0) * step_beats;
+        let max_cycle = (lookahead_beat / reset_beats).floor().max(0.0) as u64;
+
+        for cycle in min_cycle..=max_cycle {
+            let cycle_origin = (cycle as f64) * reset_beats;
+            let next_cycle_origin = ((cycle + 1) as f64) * reset_beats;
+
+            // Estimate first pulse in this cycle that could fall in [block_start_beat, block_end_beat)
+            let est_p = ((timing.block_start_beat - cycle_origin) / step_beats - 1.5)
+                .floor()
+                .max(0.0) as u64;
+
+            let mut p = est_p;
+            loop {
+                // Stop if this pulse's nominal position belongs to the next reset cycle
+                if cycle_origin + (p as f64) * step_beats >= next_cycle_origin - 1e-9 {
                     break;
                 }
 
-                self.free_next_grid_pulse += 1;
-                let seq_p = self.free_seq_counter;
-                self.free_seq_counter += 1;
+                let mut t = pulse_beat(cycle_origin, p, step_beats, lp.swing, lp.micro_shift);
+                if timing.reset_phase
+                    && p == 0
+                    && t < timing.block_start_beat
+                    && (timing.block_start_beat - t) <= (-lp.micro_shift * step_beats + 1e-6)
+                {
+                    t = timing.block_start_beat;
+                }
 
-                if rel_samples >= 0 || (just_started && p == 0) {
-                    let timing = rel_samples.clamp(0, (num_samples - 1) as i64) as u32;
-                    let ioi_beats = pulse_ioi_beats(p, step_beats, lp.swing);
-                    self.evaluate_pulse_candidate(
-                        params,
-                        lp,
-                        audible,
-                        matrix,
-                        feedback,
-                        seq_p,
-                        timing,
-                        ioi_beats,
-                        delta_b,
-                        candidates,
-                    );
+                let rel_samples = ((t - timing.block_start_beat) / timing.delta_b).round() as i64;
+                if rel_samples >= timing.num_samples as i64 {
+                    break;
+                }
+
+                if rel_samples >= 0
+                    || (timing.reset_phase && p == 0 && t >= timing.block_start_beat - 1e-9)
+                {
+                    let key = (cycle, p);
+                    if self.last_fired_key != Some(key) {
+                        // Reset Brownian walker on sync cycle boundary p == 0
+                        if p == 0 {
+                            let (s_min, _, _) = lp.normalized_window();
+                            self.brownian_pos = s_min;
+                        }
+                        self.last_fired_key = Some(key);
+                        let sample_offset =
+                            rel_samples.clamp(0, (timing.num_samples - 1) as i64) as u32;
+                        let ioi_beats = pulse_ioi_beats(p, step_beats, lp.swing);
+                        self.evaluate_pulse_candidate(ctx, p, sample_offset, ioi_beats, candidates);
+                    }
+                }
+
+                p += 1;
+                if p > est_p + 64 {
+                    break;
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn collect_free_pulses(
+        &mut self,
+        ctx: &PulseEvalContext<'_>,
+        timing: BlockTiming,
+        step_beats: f64,
+        candidates: &mut LaneBlockCandidates,
+    ) {
+        let lp = ctx.lp;
+        let mut guard = 0usize;
+        while guard < 64 {
+            guard += 1;
+            let p = self.free_next_grid_pulse;
+            let mut t = pulse_beat(
+                self.free_grid_origin,
+                p,
+                step_beats,
+                lp.swing,
+                lp.micro_shift,
+            );
+            if (timing.reset_phase || p == 0)
+                && t < timing.block_start_beat
+                && (timing.block_start_beat - t) <= (-lp.micro_shift * step_beats + 1e-6)
+            {
+                t = timing.block_start_beat;
+            }
+
+            let rel_samples = ((t - timing.block_start_beat) / timing.delta_b).round() as i64;
+            if rel_samples >= timing.num_samples as i64 {
+                break;
+            }
+
+            self.free_next_grid_pulse += 1;
+            let seq_p = self.free_seq_counter;
+            self.free_seq_counter += 1;
+
+            if rel_samples >= 0 || (timing.reset_phase && p == 0) {
+                let sample_offset = rel_samples.clamp(0, (timing.num_samples - 1) as i64) as u32;
+                let ioi_beats = pulse_ioi_beats(p, step_beats, lp.swing);
+                self.evaluate_pulse_candidate(ctx, seq_p, sample_offset, ioi_beats, candidates);
+            }
+        }
+    }
+
     fn evaluate_pulse_candidate(
         &mut self,
-        params: &EngineParamsSnapshot,
-        lp: &LaneParamsSnapshot,
-        audible: bool,
-        matrix: &SharedSequencerState,
-        feedback: &UiFeedbackState,
+        ctx: &PulseEvalContext<'_>,
         seq_pulse: u64,
         timing: u32,
         ioi_beats: f64,
-        delta_b: f64,
         candidates: &mut LaneBlockCandidates,
     ) {
-        let (step_idx, loop_iter) = self.compute_step_for_pulse(lp, seq_pulse);
-        feedback.active_step[self.lane_idx].store(step_idx as u8, Ordering::Relaxed);
+        let (step_idx, loop_iter) = self.compute_step_for_pulse(ctx.lp, seq_pulse);
+        ctx.feedback.active_step[self.lane_idx].store(step_idx as u8, Ordering::Relaxed);
 
-        if !audible {
+        if !ctx.audible {
             self.prev_step_fired = false;
             return;
         }
 
-        let step = matrix.load_step(self.lane_idx, step_idx);
+        let step = ctx.matrix.load_step(self.lane_idx, step_idx);
         if step.state == StepState::Off {
             self.prev_step_fired = false;
             return;
         }
 
-        let cond_pass = self.evaluate_condition(step, loop_iter, params.global_fill);
+        let cond_pass = self.evaluate_condition(step, loop_iter, ctx.params.global_fill);
         if !cond_pass {
             self.prev_step_fired = false;
             return;
@@ -473,8 +419,8 @@ impl LaneRuntime {
 
         self.prev_step_fired = true;
 
-        let ioi_samples = ((ioi_beats / delta_b).round() as u64).max(1);
-        let next_is_tie = self.peek_next_step_is_tie(lp, seq_pulse + 1, matrix);
+        let ioi_samples = ((ioi_beats / ctx.delta_b).round() as u64).max(1);
+        let next_is_tie = self.peek_next_step_is_tie(ctx.lp, seq_pulse + 1, ctx.matrix);
         let tied_hold = next_is_tie || step.gate_pct >= 100;
         let gate_samples = if tied_hold {
             ioi_samples
@@ -485,12 +431,12 @@ impl LaneRuntime {
         };
 
         let note = compute_midi_note(
-            lp.voice_mode,
-            lp.root_note,
+            ctx.lp.voice_mode,
+            ctx.lp.root_note,
             step.pitch_offset,
-            params.root_key,
-            params.scale,
-            params.scale_mode,
+            ctx.params.root_key,
+            ctx.params.scale,
+            ctx.params.scale_mode,
         );
 
         candidates.push(TriggerCandidate {
@@ -498,7 +444,7 @@ impl LaneRuntime {
             timing,
             step_idx,
             step_state: step.state,
-            channel: lp.midi_channel,
+            channel: ctx.lp.midi_channel,
             note,
             velocity: step.velocity,
             gate_samples,
@@ -525,8 +471,7 @@ impl LaneRuntime {
         self.process_due_ratchets(block_start_abs, block_end_abs, feedback, out);
 
         // 2. Process resolved step candidates in this block
-        for i in 0..candidates.len {
-            let c = candidates.items[i];
+        for &c in candidates.as_slice() {
             if !c.active {
                 continue;
             }
@@ -544,12 +489,14 @@ impl LaneRuntime {
                     if r_count == 1 {
                         self.voice.trigger_on(
                             block_start_abs,
-                            c.timing,
-                            c.channel,
-                            c.note,
-                            c.velocity,
-                            c.gate_samples,
-                            c.tied_hold,
+                            VoiceTrigger {
+                                timing: c.timing,
+                                channel: c.channel,
+                                note: c.note,
+                                velocity: c.velocity,
+                                gate_samples: c.gate_samples,
+                                tied_hold: c.tied_hold,
+                            },
                             out,
                         );
                         self.record_fire_feedback(onset_abs, c.velocity, feedback);
@@ -563,12 +510,14 @@ impl LaneRuntime {
                         let v0 = ratchet_velocity(c.velocity, 0, r_count, c.ratchet_decay);
                         self.voice.trigger_on(
                             block_start_abs,
-                            c.timing,
-                            c.channel,
-                            c.note,
-                            v0,
-                            sub_gate,
-                            false,
+                            VoiceTrigger {
+                                timing: c.timing,
+                                channel: c.channel,
+                                note: c.note,
+                                velocity: v0,
+                                gate_samples: sub_gate,
+                                tied_hold: false,
+                            },
                             out,
                         );
                         self.record_fire_feedback(onset_abs, v0, feedback);
@@ -594,12 +543,14 @@ impl LaneRuntime {
                 StepState::Tie => {
                     self.voice.trigger_tie(
                         block_start_abs,
-                        c.timing,
-                        c.channel,
-                        c.note,
-                        c.velocity,
-                        c.gate_samples,
-                        c.tied_hold,
+                        VoiceTrigger {
+                            timing: c.timing,
+                            channel: c.channel,
+                            note: c.note,
+                            velocity: c.velocity,
+                            gate_samples: c.gate_samples,
+                            tied_hold: c.tied_hold,
+                        },
                         out,
                     );
                 }
@@ -625,7 +576,10 @@ impl LaneRuntime {
             let mut earliest_sample = u64::MAX;
 
             for (idx, r) in self.voice.ratchets.iter().enumerate() {
-                if r.active && r.trigger_sample_abs < limit_abs && r.trigger_sample_abs < earliest_sample {
+                if r.active
+                    && r.trigger_sample_abs < limit_abs
+                    && r.trigger_sample_abs < earliest_sample
+                {
                     earliest_sample = r.trigger_sample_abs;
                     earliest_idx = Some(idx);
                 }
@@ -641,12 +595,14 @@ impl LaneRuntime {
             let timing = item.trigger_sample_abs.saturating_sub(block_start_abs) as u32;
             self.voice.trigger_on(
                 block_start_abs,
-                timing,
-                item.channel,
-                item.note,
-                item.velocity,
-                item.gate_samples,
-                false,
+                VoiceTrigger {
+                    timing,
+                    channel: item.channel,
+                    note: item.note,
+                    velocity: item.velocity,
+                    gate_samples: item.gate_samples,
+                    tied_hold: false,
+                },
                 out,
             );
             self.record_fire_feedback(item.trigger_sample_abs, item.velocity, feedback);
@@ -659,6 +615,74 @@ impl LaneRuntime {
         feedback.last_trig_vel[self.lane_idx].store(velocity, Ordering::Relaxed);
         feedback.trig_counter[self.lane_idx].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Pure deterministic mapping from a sequence pulse index to `(step_index, loop_iteration)`.
+/// Returns `None` for stochastic directions (`Random` / `Brownian`) when `len > 1`.
+#[inline]
+pub(crate) fn deterministic_step_for_pulse(
+    direction: PlayDirection,
+    s_min: usize,
+    s_max: usize,
+    len: usize,
+    seq_pulse: u64,
+) -> Option<(usize, u64)> {
+    if len <= 1 {
+        return Some((s_min, seq_pulse));
+    }
+    let l = len as u64;
+    match direction {
+        PlayDirection::Forward => Some((s_min + (seq_pulse % l) as usize, seq_pulse / l)),
+        PlayDirection::Reverse => Some((s_max - (seq_pulse % l) as usize, seq_pulse / l)),
+        PlayDirection::Pendulum => {
+            let period = 2 * l - 2;
+            let k = seq_pulse % period;
+            let idx = if k < l {
+                s_min + k as usize
+            } else {
+                s_max - (k - l + 1) as usize
+            };
+            Some((idx, seq_pulse / period))
+        }
+        PlayDirection::PendulumRepeat => {
+            let period = 2 * l;
+            let k = seq_pulse % period;
+            let idx = if k < l {
+                s_min + k as usize
+            } else {
+                s_max - (k - l) as usize
+            };
+            Some((idx, seq_pulse / period))
+        }
+        PlayDirection::Random | PlayDirection::Brownian => None,
+    }
+}
+
+/// Finds the earliest Free-mode grid pulse index at or after `target_beat`.
+#[inline]
+fn find_next_free_pulse(
+    origin: f64,
+    target_beat: f64,
+    step_beats: f64,
+    lp: &LaneParamsSnapshot,
+    allow_neg_shift_at_zero: bool,
+) -> u64 {
+    let rel = target_beat - origin;
+    let p_est = ((rel - lp.micro_shift * step_beats) / step_beats)
+        .floor()
+        .max(0.0) as u64;
+    let p_limit = p_est.saturating_add(4);
+    let mut p = p_est;
+    while p < p_limit {
+        let t = pulse_beat(origin, p, step_beats, lp.swing, lp.micro_shift);
+        if t >= target_beat - 1e-9
+            || (allow_neg_shift_at_zero && p == 0 && target_beat <= 1e-6 && lp.micro_shift < 0.0)
+        {
+            break;
+        }
+        p += 1;
+    }
+    p
 }
 
 #[inline]
@@ -693,4 +717,35 @@ pub fn ratchet_velocity(base_vel: u8, hit_idx: u8, count: u8, decay_pct: i8) -> 
         1.0 - d.abs() * ((n - 1.0 - r) / n)
     };
     ((base_vel as f64) * factor).round().clamp(1.0, 127.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_directions_traverse_window_correctly() {
+        let seq = |dir| -> Vec<usize> {
+            (0..8)
+                .map(|p| deterministic_step_for_pulse(dir, 2, 5, 4, p).unwrap().0)
+                .collect()
+        };
+
+        assert_eq!(seq(PlayDirection::Forward), vec![2, 3, 4, 5, 2, 3, 4, 5]);
+        assert_eq!(seq(PlayDirection::Reverse), vec![5, 4, 3, 2, 5, 4, 3, 2]);
+        assert_eq!(seq(PlayDirection::Pendulum), vec![2, 3, 4, 5, 4, 3, 2, 3]);
+        assert_eq!(
+            seq(PlayDirection::PendulumRepeat),
+            vec![2, 3, 4, 5, 5, 4, 3, 2]
+        );
+        assert_eq!(
+            deterministic_step_for_pulse(PlayDirection::Random, 2, 5, 4, 0),
+            None
+        );
+        // Single-step window always returns s_min even for Random/Brownian
+        assert_eq!(
+            deterministic_step_for_pulse(PlayDirection::Brownian, 3, 3, 1, 5),
+            Some((3, 5))
+        );
+    }
 }

@@ -37,6 +37,25 @@ impl TransportSnapshot {
     }
 }
 
+/// Basic audio block geometry passed into `SequencerEngine::process_block`.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioBlockInfo {
+    pub sample_rate: f32,
+    pub num_samples: usize,
+}
+
+/// Precomputed per-block timing context shared across lane and CC modulator processing.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockTiming {
+    pub block_start_beat: f64,
+    pub delta_b: f64,
+    pub num_samples: usize,
+    pub beats_per_bar: f64,
+    pub sync_reset_beats: Option<f64>,
+    pub block_start_abs: u64,
+    pub reset_phase: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LaneParamsSnapshot {
     pub mute: bool,
