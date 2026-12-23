@@ -65,6 +65,16 @@ impl LaneBlockCandidates {
             self.len += 1;
         }
     }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[TriggerCandidate] {
+        &self.items[..self.len]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [TriggerCandidate] {
+        &mut self.items[..self.len]
+    }
 }
 
 /// Pass 2: Resolves Inter-Lane Conditions (Exclude / Duck) across all 8 lanes regardless of lane index order.
@@ -86,8 +96,7 @@ pub fn resolve_inter_lane_conditions(
 
     for lane in 0..NUM_LANES {
         let mut count = 0usize;
-        for i in 0..candidates[lane].len {
-            let c = candidates[lane].items[i];
+        for &c in candidates[lane].as_slice() {
             if c.active && c.step_state == StepState::On {
                 raw_fire_times[lane][count] = block_start_abs + c.timing as u64;
                 count += 1;
@@ -117,23 +126,18 @@ pub fn resolve_inter_lane_conditions(
             continue;
         }
 
-        for i in 0..candidates[target_lane].len {
-            let cand = &mut candidates[target_lane].items[i];
+        let src_fires = &raw_fire_times[src_lane][..raw_fire_lens[src_lane]];
+
+        for cand in candidates[target_lane].as_mut_slice() {
             if !cand.active || cand.step_state != StepState::On {
                 continue;
             }
             let target_abs = block_start_abs + cand.timing as u64;
 
-            let mut hit = false;
-
             // 1. Check same-block triggers on source lane within +/- coinc_window
-            for s_idx in 0..raw_fire_lens[src_lane] {
-                let src_abs = raw_fire_times[src_lane][s_idx];
-                if target_abs.abs_diff(src_abs) <= coinc_window {
-                    hit = true;
-                    break;
-                }
-            }
+            let mut hit = src_fires
+                .iter()
+                .any(|&src_abs| target_abs.abs_diff(src_abs) <= coinc_window);
 
             // 2. Check prior-block recent trigger within coinc_window
             if !hit {

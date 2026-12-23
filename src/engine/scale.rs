@@ -20,6 +20,19 @@ pub fn scale_intervals(scale: MusicalScale) -> &'static [u8] {
     }
 }
 
+#[inline]
+fn floor_scale_degree(intervals: &[u8], rem: u8) -> usize {
+    let mut deg = 0usize;
+    for (idx, &iv) in intervals.iter().enumerate() {
+        if iv <= rem {
+            deg = idx;
+        } else {
+            break;
+        }
+    }
+    deg
+}
+
 /// Computes the final quantized MIDI note number (0..=127)
 #[inline]
 pub fn compute_midi_note(
@@ -48,15 +61,7 @@ pub fn compute_midi_note(
             let rel = root_note as i32 - key;
             let base_oct = rel.div_euclid(12);
             let rem = rel.rem_euclid(12) as u8;
-
-            let mut base_deg: i32 = 0;
-            for (idx, &iv) in intervals.iter().enumerate() {
-                if iv <= rem {
-                    base_deg = idx as i32;
-                } else {
-                    break;
-                }
-            }
+            let base_deg = floor_scale_degree(intervals, rem) as i32;
 
             let total_deg = base_deg + pitch_offset as i32;
             let oct_shift = total_deg.div_euclid(m);
@@ -70,15 +75,7 @@ pub fn compute_midi_note(
             let rel = raw - key;
             let oct = rel.div_euclid(12);
             let rem = rel.rem_euclid(12) as u8;
-
-            let mut snapped_iv = intervals[0];
-            for &iv in intervals {
-                if iv <= rem {
-                    snapped_iv = iv;
-                } else {
-                    break;
-                }
-            }
+            let snapped_iv = intervals[floor_scale_degree(intervals, rem)];
 
             let final_note = key + oct * 12 + snapped_iv as i32;
             final_note.clamp(0, 127) as u8

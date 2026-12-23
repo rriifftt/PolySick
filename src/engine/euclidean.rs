@@ -49,8 +49,8 @@ pub fn generate_euclidean(steps: usize, pulses: usize, rotation: usize) -> [bool
     let mut flat = [false; MAX_STEPS];
     let mut pos = 0;
     for g in 0..(head_count + rem_count) {
-        for j in 0..lengths[g] {
-            flat[pos] = groups[g][j];
+        for &val in groups[g].iter().take(lengths[g]) {
+            flat[pos] = val;
             pos += 1;
         }
     }

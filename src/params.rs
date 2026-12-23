@@ -23,6 +23,15 @@ pub enum SyncReset {
 }
 
 impl SyncReset {
+    pub const ALL: &'static [Self] = &[
+        Self::Free,
+        Self::Bars1,
+        Self::Bars2,
+        Self::Bars4,
+        Self::Bars8,
+        Self::Bars16,
+    ];
+
     pub fn bars(self) -> Option<f64> {
         match self {
             Self::Free => None,
@@ -31,6 +40,17 @@ impl SyncReset {
             Self::Bars4 => Some(4.0),
             Self::Bars8 => Some(8.0),
             Self::Bars16 => Some(16.0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Bars1 => "1 Bar",
+            Self::Bars2 => "2 Bars",
+            Self::Bars4 => "4 Bars",
+            Self::Bars8 => "8 Bars",
+            Self::Bars16 => "16 Bars",
         }
     }
 }
@@ -64,6 +84,21 @@ pub enum RootKey {
 }
 
 impl RootKey {
+    pub const ALL: &'static [Self] = &[
+        Self::C,
+        Self::Cs,
+        Self::D,
+        Self::Ds,
+        Self::E,
+        Self::F,
+        Self::Fs,
+        Self::G,
+        Self::Gs,
+        Self::A,
+        Self::As,
+        Self::B,
+    ];
+
     #[inline]
     pub fn semitone(self) -> u8 {
         match self {
@@ -79,6 +114,23 @@ impl RootKey {
             Self::A => 9,
             Self::As => 10,
             Self::B => 11,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::C => "C",
+            Self::Cs => "C#",
+            Self::D => "D",
+            Self::Ds => "D#",
+            Self::E => "E",
+            Self::F => "F",
+            Self::Fs => "F#",
+            Self::G => "G",
+            Self::Gs => "G#",
+            Self::A => "A",
+            Self::As => "A#",
+            Self::B => "B",
         }
     }
 }
@@ -117,6 +169,46 @@ pub enum MusicalScale {
     Diminished,
 }
 
+impl MusicalScale {
+    pub const ALL: &'static [Self] = &[
+        Self::Chromatic,
+        Self::Major,
+        Self::NaturalMinor,
+        Self::HarmonicMinor,
+        Self::Dorian,
+        Self::Phrygian,
+        Self::Lydian,
+        Self::Mixolydian,
+        Self::Locrian,
+        Self::MinorPentatonic,
+        Self::MajorPentatonic,
+        Self::Hirajoshi,
+        Self::InSen,
+        Self::WholeTone,
+        Self::Diminished,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chromatic => "Chromatic",
+            Self::Major => "Major",
+            Self::NaturalMinor => "Natural Minor",
+            Self::HarmonicMinor => "Harmonic Minor",
+            Self::Dorian => "Dorian",
+            Self::Phrygian => "Phrygian",
+            Self::Lydian => "Lydian",
+            Self::Mixolydian => "Mixolydian",
+            Self::Locrian => "Locrian",
+            Self::MinorPentatonic => "Minor Pentatonic",
+            Self::MajorPentatonic => "Major Pentatonic",
+            Self::Hirajoshi => "Hirajoshi",
+            Self::InSen => "In-Sen",
+            Self::WholeTone => "Whole Tone",
+            Self::Diminished => "Diminished",
+        }
+    }
+}
+
 #[derive(Enum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScaleQuantizeMode {
     #[name = "Degree"]
@@ -125,12 +217,48 @@ pub enum ScaleQuantizeMode {
     SemitoneSnap,
 }
 
+impl ScaleQuantizeMode {
+    pub const ALL: &'static [Self] = &[Self::Degree, Self::SemitoneSnap];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Degree => "Deg",
+            Self::SemitoneSnap => "Snap",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Degree => Self::SemitoneSnap,
+            Self::SemitoneSnap => Self::Degree,
+        }
+    }
+}
+
 #[derive(Enum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaneVoiceMode {
     #[name = "Drum"]
     Drum,
     #[name = "Synth"]
     Synth,
+}
+
+impl LaneVoiceMode {
+    pub const ALL: &'static [Self] = &[Self::Drum, Self::Synth];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Drum => "DRM",
+            Self::Synth => "SYN",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Drum => Self::Synth,
+            Self::Synth => Self::Drum,
+        }
+    }
 }
 
 #[derive(Enum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +292,18 @@ pub enum ClockDivision {
 }
 
 impl ClockDivision {
+    pub const ALL: &'static [Self] = &[
+        Self::Div8,
+        Self::Div4,
+        Self::Div3,
+        Self::Div2,
+        Self::Dotted16,
+        Self::Mult1,
+        Self::Mult1_5,
+        Self::Mult2,
+        Self::Mult3,
+    ];
+
     /// Returns step length in quarter-note beats
     #[inline]
     pub fn step_beats(self) -> f64 {
@@ -210,6 +350,14 @@ pub enum PolyrhythmSpan {
 }
 
 impl PolyrhythmSpan {
+    pub const ALL: &'static [Self] = &[
+        Self::Beats1,
+        Self::Beats2,
+        Self::Bar1,
+        Self::Bars2,
+        Self::Bars4,
+    ];
+
     #[inline]
     pub fn span_beats(self, beats_per_bar: f64) -> f64 {
         match self {
@@ -218,6 +366,16 @@ impl PolyrhythmSpan {
             Self::Bar1 => beats_per_bar,
             Self::Bars2 => beats_per_bar * 2.0,
             Self::Bars4 => beats_per_bar * 4.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Beats1 => "1 Beat",
+            Self::Beats2 => "2 Beats",
+            Self::Bar1 => "1 Bar",
+            Self::Bars2 => "2 Bars",
+            Self::Bars4 => "4 Bars",
         }
     }
 }
@@ -239,6 +397,15 @@ pub enum PlayDirection {
 }
 
 impl PlayDirection {
+    pub const ALL: &'static [Self] = &[
+        Self::Forward,
+        Self::Reverse,
+        Self::Pendulum,
+        Self::PendulumRepeat,
+        Self::Random,
+        Self::Brownian,
+    ];
+
     pub fn symbol(self) -> &'static str {
         match self {
             Self::Forward => "->",
@@ -247,6 +414,17 @@ impl PlayDirection {
             Self::PendulumRepeat => "<=>",
             Self::Random => "?",
             Self::Brownian => "~",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Forward => Self::Reverse,
+            Self::Reverse => Self::Pendulum,
+            Self::Pendulum => Self::PendulumRepeat,
+            Self::PendulumRepeat => Self::Random,
+            Self::Random => Self::Brownian,
+            Self::Brownian => Self::Forward,
         }
     }
 }
@@ -274,6 +452,18 @@ pub enum InterLaneSource {
 }
 
 impl InterLaneSource {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Track1,
+        Self::Track2,
+        Self::Track3,
+        Self::Track4,
+        Self::Track5,
+        Self::Track6,
+        Self::Track7,
+        Self::Track8,
+    ];
+
     #[inline]
     pub fn lane_index(self) -> Option<usize> {
         match self {
@@ -288,6 +478,20 @@ impl InterLaneSource {
             Self::Track8 => Some(7),
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Track1 => "Track 1",
+            Self::Track2 => "Track 2",
+            Self::Track3 => "Track 3",
+            Self::Track4 => "Track 4",
+            Self::Track5 => "Track 5",
+            Self::Track6 => "Track 6",
+            Self::Track7 => "Track 7",
+            Self::Track8 => "Track 8",
+        }
+    }
 }
 
 #[derive(Enum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +502,18 @@ pub enum InterLaneMode {
     Exclude,
     #[name = "Duck"]
     Duck,
+}
+
+impl InterLaneMode {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Exclude, Self::Duck];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Exclude => "Exclude",
+            Self::Duck => "Duck",
+        }
+    }
 }
 
 #[derive(Params)]
@@ -389,7 +605,7 @@ impl LaneParams {
                 default_root,
                 IntRange::Linear { min: 0, max: 127 },
             )
-            .with_value_to_string(Arc::new(|v| midi_note_name(v))),
+            .with_value_to_string(Arc::new(midi_note_name)),
             engine_mode: EnumParam::new(
                 format!("Track {track_num} Engine Mode"),
                 EngineMode::Polymeter,

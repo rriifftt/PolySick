@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use nih_plug::prelude::*;
 
-use crate::engine::transport::{EngineParamsSnapshot, FixedEventBuffer, TransportSnapshot};
+use crate::engine::transport::{
+    AudioBlockInfo, EngineParamsSnapshot, FixedEventBuffer, TransportSnapshot,
+};
 use crate::engine::SequencerEngine;
 use crate::params::PolySickParams;
 use crate::state::UiFeedbackState;
@@ -113,8 +115,10 @@ impl Plugin for PolySick {
             &params_snap,
             &self.params.seq_state,
             &self.feedback,
-            self.sample_rate,
-            num_samples,
+            AudioBlockInfo {
+                sample_rate: self.sample_rate,
+                num_samples,
+            },
             &mut self.event_buffer,
         );
 
