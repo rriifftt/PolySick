@@ -89,6 +89,25 @@ impl Default for EditorState {
     }
 }
 
+/// Atomically sets a nih-plug parameter (begin -> set -> end).
+#[inline]
+pub fn set_param<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
+    setter.begin_set_parameter(param);
+    setter.set_parameter(param, value);
+    setter.end_set_parameter(param);
+}
+
+/// Scales RGB channels of a color by `factor`, preserving alpha.
+#[inline]
+pub fn scale_color(c: egui::Color32, factor: f32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        (c.r() as f32 * factor).clamp(0.0, 255.0) as u8,
+        (c.g() as f32 * factor).clamp(0.0, 255.0) as u8,
+        (c.b() as f32 * factor).clamp(0.0, 255.0) as u8,
+        c.a(),
+    )
+}
+
 pub fn create(
     params: Arc<PolySickParams>,
     feedback: Arc<UiFeedbackState>,
