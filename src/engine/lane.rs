@@ -107,6 +107,7 @@ impl LaneRuntime {
         &mut self,
         lp: &LaneParamsSnapshot,
         new_beat: f64,
+        beats_per_bar: f64,
         sync_reset_beats: Option<f64>,
         out: &mut FixedEventBuffer,
     ) {
@@ -117,14 +118,16 @@ impl LaneRuntime {
         self.last_fired_key = None;
 
         let (s_min, _, _) = lp.normalized_window();
+        let step_beats = lp.step_beats(beats_per_bar);
+        self.prev_step_beats = step_beats;
         if sync_reset_beats.is_some() {
             // SyncReset mode: reset Brownian walker to start on jump
             self.brownian_pos = s_min;
         } else {
             // Free mode: preserve `free_seq_counter` so polymeter keeps evolving across DAW loop,
-            // while re-anchoring grid origin to `new_beat` so hits lock tightly to DAW beats!
-            self.free_grid_origin = new_beat;
-            self.free_next_grid_pulse = 0;
+            // while keeping grid origin anchored to DAW beat 0.0 so hits stay locked to DAW beats!
+            self.free_grid_origin = 0.0;
+            self.free_next_grid_pulse = find_next_free_pulse(0.0, new_beat, step_beats, lp, true);
         }
     }
 
@@ -237,18 +240,14 @@ impl LaneRuntime {
         if !timing.reset_phase && (step_beats - self.prev_step_beats).abs() > 1e-9 {
             self.last_fired_key = None;
             if timing.sync_reset_beats.is_none() {
-                if timing.block_start_beat < self.free_grid_origin {
-                    self.free_grid_origin = timing.block_start_beat;
-                    self.free_next_grid_pulse = 0;
-                } else {
-                    self.free_next_grid_pulse = find_next_free_pulse(
-                        self.free_grid_origin,
-                        timing.block_start_beat,
-                        step_beats,
-                        lp,
-                        false,
-                    );
-                }
+                self.free_grid_origin = 0.0;
+                self.free_next_grid_pulse = find_next_free_pulse(
+                    0.0,
+                    timing.block_start_beat,
+                    step_beats,
+                    lp,
+                    false,
+                );
             }
         }
         self.prev_step_beats = step_beats;
@@ -286,8 +285,11 @@ impl LaneRuntime {
         candidates: &mut LaneBlockCandidates,
     ) {
         let lp = ctx.lp;
-        let min_cycle = (timing.block_start_beat / reset_beats).floor().max(0.0) as u64;
         let lookahead_beat = block_end_beat - lp.micro_shift.min(0.0) * step_beats;
+        if lookahead_beat < -1e-9 {
+            return;
+        }
+        let min_cycle = (timing.block_start_beat / reset_beats).floor().max(0.0) as u64;
         let max_cycle = (lookahead_beat / reset_beats).floor().max(0.0) as u64;
 
         for cycle in min_cycle..=max_cycle {
