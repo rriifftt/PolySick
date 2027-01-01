@@ -79,9 +79,20 @@ impl CcModRuntime {
             return;
         }
 
+        let block_end_beat = timing.block_start_beat + (timing.num_samples as f64) * timing.delta_b;
+        if block_end_beat <= 0.0 {
+            return;
+        }
+
         let (s_min, _, win_len) = lp.normalized_cc_window();
         let step_beats = lp.cc_clock_div.step_beats();
-        let mut s = 0usize;
+        let mut s = if timing.block_start_beat < 0.0 {
+            ((-timing.block_start_beat) / timing.delta_b)
+                .ceil()
+                .max(0.0) as usize
+        } else {
+            0
+        };
 
         while s < timing.num_samples {
             let beat = timing.block_start_beat + (s as f64) * timing.delta_b;
